@@ -237,7 +237,11 @@ class ReviewService:
         )
 
     def complete(self, user, application_id, command):
-        return self._apply(user, application_id, Application.complete, command)
+        def issue(application, specialist_id, data):
+            version = self.store.load_version(application.version_id)
+            return application.complete(specialist_id, data, version)
+
+        return self._apply(user, application_id, issue, command)
 
     def _apply(self, user: User, application_id, operation, argument):
         SessionService.require_role(user, Role.SPECIALIST)

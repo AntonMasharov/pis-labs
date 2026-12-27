@@ -2,7 +2,6 @@
 
 import json
 import sqlite3
-from pathlib import Path
 
 from domain import (
     Application,
@@ -20,11 +19,10 @@ from domain import (
     SupplementContext,
     SupplementRequest,
     User,
-    now,
     deadline_fields,
     require,
-    uid,
 )
+from migrations import migrate
 
 
 class ApplicationRepository:
@@ -43,17 +41,7 @@ class ApplicationRepository:
 
     def initialize(self, specialist_phone):
         self.db.execute("PRAGMA journal_mode=WAL")
-        self.db.executescript(
-            Path(__file__).with_name("schema.sql").read_text(encoding="utf-8")
-        )
-        self.db.execute(
-            "INSERT OR IGNORE INTO users VALUES (?,?,?,?)",
-            (uid(), specialist_phone, Role.SPECIALIST, now()),
-        )
-        user = self.one("SELECT * FROM users WHERE phone=?", (specialist_phone,))
-        require(
-            user["role"] == Role.SPECIALIST, "Телефон специалиста занят заявителем."
-        )
+        migrate(self.db, specialist_phone)
 
     def one(self, sql, params=()):
         row = self.db.execute(sql, params).fetchone()
@@ -163,9 +151,13 @@ class ApplicationRepository:
             (application_id, source_version_id),
         )
         require(row, "Исходная версия не найдена в этой заявке.", 409)
-        data = self.version(row["id"], content=True)
+        version = self.load_version(row["id"])
+        return SupplementContext(application_id, user.id, version)
+
+    def load_version(self, version_id) -> ApplicationVersion:
+        data = self.version(version_id, content=True)
         q = data["questionnaire"]
-        version = ApplicationVersion(
+        return ApplicationVersion(
             data["number"],
             Questionnaire(
                 q["citizenship"],
@@ -195,7 +187,6 @@ class ApplicationRepository:
             data["id"],
             data["submittedAt"],
         )
-        return SupplementContext(application_id, user.id, version)
 
     def begin_and_lock(self, application_id, user: User):
         self.begin()

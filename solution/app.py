@@ -14,7 +14,6 @@ from pathlib import Path
 from urllib.parse import quote, urlsplit
 
 from domain import (
-    COUNTRIES,
     KINDS,
     STATUSES,
     ChecklistPolicy,
@@ -22,6 +21,7 @@ from domain import (
     SupplementValidator,
     require,
 )
+from settings import COUNTRIES, PROCESSING_DAYS
 from repository import ApplicationRepository
 from services import (
     ApplicationQueryService,
@@ -71,14 +71,8 @@ class Handler(BaseHTTPRequestHandler):
             return ""
         return cookies["session"].value if "session" in cookies else ""
 
-    def do_GET(self):
-        self.handle_request(False)
-
-    def do_POST(self):
-        self.handle_request(True)
-
     def read_command(self) -> dict:
-        """Read a bounded JSON object from a POST request."""
+        """Read a bounded JSON object from a request."""
         require(
             self.headers.get("Content-Type", "").split(";")[0] == "application/json",
             "Ожидается JSON.",
@@ -100,7 +94,9 @@ class Handler(BaseHTTPRequestHandler):
         require(isinstance(command, dict), "Ожидается объект JSON.")
         return command
 
-    def handle_request(self, post):
+    def handle_request(self):
+        post = self.command == "POST"
+        get = self.command == "GET"
         try:
             expected = {
                 f"127.0.0.1:{self.server.server_port}",
@@ -108,7 +104,7 @@ class Handler(BaseHTTPRequestHandler):
             }
             host = self.headers.get("Host", "")
             require(host in expected, "Недопустимый адрес сервера.", 403)
-            if post:
+            if not get:
                 require(
                     self.headers.get("Sec-Fetch-Site") != "cross-site",
                     "Недопустимый источник запроса.",
@@ -121,24 +117,31 @@ class Handler(BaseHTTPRequestHandler):
                     403,
                 )
             path = urlsplit(self.path).path
-            if not post and path in ("/", "/app.js", "/style.css"):
+            if get and (
+                path in ("/", "/style.css") or re.fullmatch(r"/[a-z-]+\.js", path)
+            ):
+                if path.endswith(".js"):
+                    script = ROOT / "static" / path[1:]
+                    require(script.is_file(), "Модуль не найден.", 404)
+                    return self.send(
+                        200, script.read_bytes(), "text/javascript; charset=utf-8"
+                    )
                 name = "index.html" if path == "/" else path[1:]
                 media = {
                     "index.html": "text/html; charset=utf-8",
-                    "app.js": "text/javascript; charset=utf-8",
                     "style.css": "text/css; charset=utf-8",
                 }[name]
                 return self.send(200, (ROOT / "static" / name).read_bytes(), media)
             require(path.startswith("/api/"), "Страница не найдена.", 404)
-            command = self.read_command() if post else {}
+            command = self.read_command() if post or self.command == "PATCH" else {}
             with ApplicationRepository(self.server.db_path) as store:
                 auth = SessionService(store)
-                if post and path == "/api/auth/code":
-                    return self.send(200, auth.send_code(command))
-                if post and path == "/api/auth/verify":
+                if post and path == "/api/sms-challenges":
+                    return self.send(201, auth.send_code(command))
+                if post and path == "/api/sessions":
                     token, result = auth.authenticate(command)
                     return self.send(
-                        200,
+                        201,
                         result,
                         headers={
                             "Set-Cookie": f"session={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=86400"
@@ -146,7 +149,7 @@ class Handler(BaseHTTPRequestHandler):
                     )
                 session = auth.require_session(self.token())
                 user = session.user
-                if post:
+                if not get:
                     require(
                         hmac.compare_digest(
                             self.headers.get("X-CSRF-Token", ""), session.csrf
@@ -154,18 +157,19 @@ class Handler(BaseHTTPRequestHandler):
                         "Обновите страницу и повторите действие.",
                         403,
                     )
-                if not post and path == "/api/me":
+                if get and path == "/api/me":
                     return self.send(
                         200,
                         dict(
                             user=dict(id=user.id, phone=user.phone, role=user.role),
                             csrf=session.csrf,
                             countries=COUNTRIES,
+                            processingDays=PROCESSING_DAYS,
                             kinds={k: sorted(v) for k, v in KINDS.items()},
                             statuses=STATUSES,
                         ),
                     )
-                if post and path == "/api/logout":
+                if self.command == "DELETE" and path == "/api/sessions/current":
                     store.db.execute(
                         "DELETE FROM sessions WHERE tokenHash=?", (session.token_hash,)
                     )
@@ -183,12 +187,12 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send(
                         200, dict(checklist=[item.to_payload() for item in checklist])
                     )
-                if path == "/api/applications/completed" and not post:
+                if path == "/api/applications/completed" and get:
                     return self.send(
                         200,
                         ApplicationQueryService(store).dashboard(user, completed=True),
                     )
-                if path == "/api/applications":
+                if path == "/api/applications" and (get or post):
                     if post:
                         app_id = SubmissionService(store).submit(user, command)
                         return self.send(201, dict(id=app_id))
@@ -197,44 +201,45 @@ class Handler(BaseHTTPRequestHandler):
                         ApplicationQueryService(store).dashboard(user, completed=False),
                     )
                 match = re.fullmatch(
-                    r"/api/applications/([a-f0-9-]+)(?:/(supplement|start|assess|request|complete))?",
+                    r"/api/applications/([a-f0-9-]+)(?:/(supplement-form|versions|reviews|reviews/current|supplement-requests|conclusions))?",
                     path,
                 )
                 if match:
-                    app_id, action = match.groups()
-                    if not post and not action:
+                    app_id, resource = match.groups()
+                    if get and not resource:
                         return self.send(
                             200,
                             ApplicationQueryService(store).get_own_application(
                                 user, app_id
                             ),
                         )
-                    if not post and action == "supplement":
+                    if get and resource == "supplement-form":
                         return self.send(
                             200,
                             ApplicationQueryService(store).open_supplement(
                                 user, app_id
                             ),
                         )
-                    if post and action == "supplement":
+                    if post and resource == "versions":
                         command["applicationId"] = app_id
                         result = SupplementController(store).submit(
                             self.token(), command
                         )
-                        return self.send(200, result)
-                    if post and action in ("start", "assess", "request", "complete"):
-                        user = auth.require_specialist(self.token())
-                        service = ReviewService(store)
-                        operation = {
-                            "start": service.start,
-                            "assess": service.save_assessment,
-                            "request": service.request_supplement,
-                            "complete": service.complete,
-                        }[action]
-                        result = operation(user, app_id, command)
-                        return self.send(200, dict(id=result))
+                        return self.send(201, result)
+                    service = ReviewService(store)
+                    operations = {
+                        ("POST", "reviews"): service.start,
+                        ("PATCH", "reviews/current"): service.save_assessment,
+                        ("POST", "supplement-requests"): service.request_supplement,
+                        ("POST", "conclusions"): service.complete,
+                    }
+                    operation = operations.get((self.command, resource))
+                    require(operation, "Метод не поддерживается.", 405)
+                    user = auth.require_specialist(self.token())
+                    result = operation(user, app_id, command)
+                    return self.send(201 if post else 200, dict(id=result))
                 match = re.fullmatch(r"/api/documents/([a-f0-9-]+)", path)
-                if match and not post:
+                if match and get:
                     doc = store.one(
                         "SELECT d.*,v.applicationId FROM documents d JOIN versions v "
                         "ON v.id=d.versionId WHERE d.id=?",
@@ -271,14 +276,20 @@ class Handler(BaseHTTPRequestHandler):
                 ),
             )
 
+    do_GET = do_POST = do_PATCH = do_DELETE = handle_request
+
 
 def create_server(db_path, port=8000, specialist_phone="+79990000001"):
     db_path = Path(db_path).resolve()
     db_path.parent.mkdir(parents=True, exist_ok=True)
     with ApplicationRepository(db_path) as store:
         store.initialize(SessionService.phone(specialist_phone))
+        specialist = store.one(
+            "SELECT phone FROM users WHERE role='SPECIALIST' ORDER BY registeredAt LIMIT 1"
+        )
     server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
     server.db_path = db_path
+    server.specialist_phone = specialist["phone"] if specialist else "нет записи"
     server.daemon_threads = True
     return server
 
@@ -296,7 +307,7 @@ def main():
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     server = create_server(args.db, args.port, args.specialist_phone)
     print(
-        f"Откройте http://127.0.0.1:{server.server_port}\nСпециалист: {args.specialist_phone}; SMS-код: 123456",
+        f"Откройте http://127.0.0.1:{server.server_port}\nСпециалист: {server.specialist_phone}; SMS-код: 123456",
         flush=True,
     )
     try:

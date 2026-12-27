@@ -30,7 +30,7 @@ class Client:
             urllib.request.HTTPCookieProcessor(self.cookies)
         )
 
-    def call(self, path, body=None, csrf=True, headers=None):
+    def call(self, path, body=None, csrf=True, headers=None, method=None):
         request_headers = {"Content-Type": "application/json"}
         if csrf:
             request_headers["X-CSRF-Token"] = self.csrf
@@ -39,6 +39,7 @@ class Client:
             self.url + "/api" + path,
             data=json.dumps(body).encode() if body is not None else None,
             headers=request_headers,
+            method=method,
         )
         try:
             response = self.opener.open(request)
@@ -50,12 +51,12 @@ class Client:
         return response.status, data
 
     def auth(self, phone, mode="register"):
-        status, data = self.call("/auth/code", dict(phone=phone, mode=mode))
-        assert status == 200, data
+        status, data = self.call("/sms-challenges", dict(phone=phone, mode=mode))
+        assert status == 201, data
         status, data = self.call(
-            "/auth/verify", dict(challengeId=data["challengeId"], code="123456")
+            "/sessions", dict(challengeId=data["challengeId"], code="123456")
         )
-        assert status == 200, data
+        assert status == 201, data
         self.csrf = data["csrf"]
         return data["user"]
 
@@ -84,6 +85,10 @@ def document(code="5.2", content=b"\x89PNG\r\n\x1a\nexample"):
     )
 
 
+def certificate():
+    return dict(document("5.1"), kind="Сертификат")
+
+
 class WorkflowTest(unittest.TestCase):
     def setUp(self):
         artifacts = Path(__file__).resolve().parents[1] / ".artifacts"
@@ -105,44 +110,111 @@ class WorkflowTest(unittest.TestCase):
         self.thread.join()
         self.temp.cleanup()
 
-    def submit(self, files=None):
+    def submit(self, files=None, **answers):
         status, result = self.applicant.call(
             "/applications",
-            dict(questionnaire=questionnaire(), newDocuments=files or []),
+            dict(questionnaire=questionnaire(**answers), newDocuments=files or []),
         )
         self.assertEqual(status, 201, result)
         return result["id"]
+
+    def submit_ready(self):
+        return self.submit([certificate(), document()], hasInn=True, inn="123456789012")
 
     def view(self, app_id, client=None):
         status, data = (client or self.applicant).call("/applications/" + app_id)
         self.assertEqual(status, 200, data)
         return data
 
+    def test_missing_evidence_blocks_conclusion(self):
+        inn = dict(hasInn=True, inn="123456789012")
+        for missing, files, answers in [
+            ("5.1", [document()], inn),
+            ("5.2", [certificate()], inn),
+            ("5.3", [certificate(), document()], {}),
+            ("all", [], {}),
+        ]:
+            with self.subTest(missing=missing):
+                app_id = self.submit(files, **answers)
+                self.start(app_id)
+                a = self.assess(app_id)
+                status, result = self.specialist.call(
+                    f"/applications/{app_id}/conclusions",
+                    dict(**self.review_command(a), text="Комплект готов"),
+                )
+                self.assertEqual(status, 400, result)
+                self.assertEqual(self.view(app_id), a)
+
+    def test_transfer_requires_matching_kind_and_only_latest_counts(self):
+        app_id = self.submit([certificate(), document()])
+        a = self.request_supplement(app_id)
+        cmd = self.supplement_command(a)
+        cmd["questionnaire"]["hasLanguageDocument"] = True
+        path = f"/applications/{app_id}/versions"
+        status, result = self.applicant.call(path, cmd)
+        self.assertEqual(status, 400, result)
+        self.assertIn("5.1", result["error"])
+        self.assertEqual(len(self.view(app_id)["versions"]), 1)
+        cmd["selectedDocumentIds"] = [
+            d["id"] for d in a["latest"]["documents"] if d["code"] == "5.2"
+        ]
+        self.assertEqual(self.applicant.call(path, cmd)[0], 201)
+        self.start(app_id)
+        assessed = self.assess(app_id)
+        status, _ = self.specialist.call(
+            f"/applications/{app_id}/conclusions",
+            dict(**self.review_command(assessed), text="Комплект готов"),
+        )
+        self.assertEqual(status, 400)
+        self.assertIsNone(self.view(app_id)["conclusion"])
+
+    def test_migration_runs_once(self):
+        with ApplicationRepository(self.path) as store:
+            self.assertEqual(store.db.execute("PRAGMA user_version").fetchone()[0], 1)
+            store.initialize("+79995555555")
+            self.assertEqual(
+                store.many("SELECT phone FROM users WHERE role='SPECIALIST'"),
+                [{"phone": "+79990000001"}],
+            )
+
+    def test_upgrade_preserves_existing_service_and_user(self):
+        app_id = self.submit_ready()
+        original = self.view(app_id)
+        with ApplicationRepository(self.path) as store:
+            # The previous release used this schema without a migration number.
+            store.db.execute("PRAGMA user_version=0")
+            before = store.many("SELECT * FROM users ORDER BY id")
+            store.initialize("+79990000001")
+            self.assertEqual(store.many("SELECT * FROM users ORDER BY id"), before)
+        self.assertEqual(self.view(app_id), original)
+
     def test_decisions_preserve_assessment_time(self):
-        for action in ("request", "complete"):
+        for action in ("supplement-requests", "conclusions"):
             with self.subTest(action=action):
-                app_id = self.submit()
+                app_id = (
+                    self.submit_ready() if action == "conclusions" else self.submit()
+                )
                 self.assertIsNone(self.start(app_id)["review"]["assessedAt"])
                 stamp = "2026-12-01T10:00:00+00:00"
                 with patch("domain.now", return_value=stamp):
-                    a = self.assess(app_id, action == "request")
+                    a = self.assess(app_id, action == "supplement-requests")
                 self.assertEqual(a["review"]["assessedAt"], stamp)
                 status, result = self.specialist.call(
                     f"/applications/{app_id}/{action}",
                     dict(**self.review_command(a), text="Решение специалиста"),
                 )
-                self.assertEqual(status, 200, result)
+                self.assertEqual(status, 201, result)
                 self.assertEqual(self.view(app_id)["review"]["assessedAt"], stamp)
 
     def test_dashboard_queue_archive_and_owner_scope(self):
-        done = self.submit()
+        done = self.submit_ready()
         self.start(done)
         a = self.assess(done)
         status, result = self.specialist.call(
-            f"/applications/{done}/complete",
+            f"/applications/{done}/conclusions",
             dict(**self.review_command(a), text="Комплект готов"),
         )
-        self.assertEqual(status, 200, result)
+        self.assertEqual(status, 201, result)
         pending = self.submit()
         self.request_supplement(pending)
         for client, expected in [
@@ -181,9 +253,9 @@ class WorkflowTest(unittest.TestCase):
             self.assertEqual(data["applications"][0]["dueAt"], expected)
         application = self.request_supplement(app_id)
         status, result = self.applicant.call(
-            f"/applications/{app_id}/supplement", self.supplement_command(application)
+            f"/applications/{app_id}/versions", self.supplement_command(application)
         )
-        self.assertEqual(status, 200, result)
+        self.assertEqual(status, 201, result)
         self.assertEqual(self.view(app_id)["dueAt"], expected)
 
     def review_command(self, a):
@@ -195,9 +267,9 @@ class WorkflowTest(unittest.TestCase):
     def start(self, app_id):
         a = self.view(app_id)
         status, result = self.specialist.call(
-            f"/applications/{app_id}/start", self.review_command(a)
+            f"/applications/{app_id}/reviews", self.review_command(a)
         )
-        self.assertEqual(status, 200, result)
+        self.assertEqual(status, 201, result)
         return self.view(app_id)
 
     def assess(self, app_id, correction=False):
@@ -215,8 +287,9 @@ class WorkflowTest(unittest.TestCase):
             for c in ("5.1", "5.2", "5.3")
         ]
         status, result = self.specialist.call(
-            f"/applications/{app_id}/assess",
+            f"/applications/{app_id}/reviews/current",
             dict(**self.review_command(a), findings=findings),
+            method="PATCH",
         )
         self.assertEqual(status, 200, result)
         return self.view(app_id)
@@ -225,10 +298,10 @@ class WorkflowTest(unittest.TestCase):
         self.start(app_id)
         a = self.assess(app_id, True)
         status, result = self.specialist.call(
-            f"/applications/{app_id}/request",
+            f"/applications/{app_id}/supplement-requests",
             dict(**self.review_command(a), text="Приложите сертификат и укажите ИНН."),
         )
-        self.assertEqual(status, 200, result)
+        self.assertEqual(status, 201, result)
         return self.view(app_id)
 
     def supplement_command(self, a):
@@ -242,20 +315,21 @@ class WorkflowTest(unittest.TestCase):
 
     def test_open_supplement_requires_owner_and_current_request(self):
         app_id = self.submit()
-        path = f"/applications/{app_id}/supplement"
-        self.assertEqual(self.applicant.call(path)[0], 409)
+        form_path = f"/applications/{app_id}/supplement-form"
+        path = f"/applications/{app_id}/versions"
+        self.assertEqual(self.applicant.call(form_path)[0], 409)
         a = self.request_supplement(app_id)
-        self.assertEqual(self.specialist.call(path)[0], 403)
+        self.assertEqual(self.specialist.call(form_path)[0], 403)
         other = Client(self.url)
         other.auth("+79992222222")
-        self.assertEqual(other.call(path)[0], 404)
+        self.assertEqual(other.call(form_path)[0], 404)
         self.assertEqual(other.call(path, {})[0], 400)
         self.assertEqual(other.call(path, self.supplement_command(a))[0], 404)
-        status, form = self.applicant.call(path)
+        status, form = self.applicant.call(form_path)
         self.assertEqual(status, 200)
         self.assertEqual(form["request"], a["request"])
         status, accepted = self.applicant.call(path, self.supplement_command(form))
-        self.assertEqual(status, 200, accepted)
+        self.assertEqual(status, 201, accepted)
         self.assertEqual(accepted["latest"]["number"], 2)
         self.assertIsNone(accepted["review"])
         self.assertIsNone(accepted["request"])
@@ -268,7 +342,7 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(
             accepted["latest"]["checklist"], self.view(app_id)["latest"]["checklist"]
         )
-        self.assertEqual(self.applicant.call(path)[0], 409)
+        self.assertEqual(self.applicant.call(form_path)[0], 409)
 
     def test_document_kind_derived_from_questionnaire(self):
         upload = document("5.1")
@@ -299,26 +373,27 @@ class WorkflowTest(unittest.TestCase):
         first_version = a["latest"]["id"]
         old_doc = a["latest"]["documents"][0]["id"]
         cmd = self.supplement_command(a)
-        status, data = self.applicant.call(f"/applications/{app_id}/supplement", cmd)
-        self.assertEqual(status, 200, data)
-        status, _ = self.applicant.call(f"/applications/{app_id}/supplement", cmd)
+        cmd["newDocuments"] = [certificate()]
+        status, data = self.applicant.call(f"/applications/{app_id}/versions", cmd)
+        self.assertEqual(status, 201, data)
+        status, _ = self.applicant.call(f"/applications/{app_id}/versions", cmd)
         self.assertEqual(status, 409)
         a = self.start(app_id)
         # Completion before assessment is forbidden.
         status, _ = self.specialist.call(
-            f"/applications/{app_id}/complete",
+            f"/applications/{app_id}/conclusions",
             dict(**self.review_command(a), text="Комплект соответствует."),
         )
         self.assertEqual(status, 400)
         a = self.assess(app_id)
         status, data = self.specialist.call(
-            f"/applications/{app_id}/complete",
+            f"/applications/{app_id}/conclusions",
             dict(
                 **self.review_command(a),
                 text="Комплект документов соответствует перечню 5.1–5.3.",
             ),
         )
-        self.assertEqual(status, 200, data)
+        self.assertEqual(status, 201, data)
         a = self.view(app_id)
         self.assertEqual(a["status"], "COMPLETED")
         self.assertEqual(len(a["history"]), 6)
@@ -326,7 +401,7 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(a["versions"][0]["id"], first_version)
         self.assertFalse(a["versions"][0]["questionnaire"]["hasInn"])
         self.assertTrue(a["versions"][1]["questionnaire"]["hasInn"])
-        new_doc = a["latest"]["documents"][0]["id"]
+        new_doc = next(d["id"] for d in a["latest"]["documents"] if d["code"] == "5.2")
         self.assertNotEqual(old_doc, new_doc)
         for doc_id in (old_doc, new_doc):
             status, content = self.applicant.call("/documents/" + doc_id)
@@ -354,7 +429,7 @@ class WorkflowTest(unittest.TestCase):
         stranger.auth("+79992222222")
         self.assertEqual(stranger.call("/applications/" + app_id)[0], 404)
         self.assertEqual(stranger.call("/documents/" + doc_id)[0], 404)
-        self.assertEqual(stranger.call(f"/applications/{app_id}/start", {})[0], 403)
+        self.assertEqual(stranger.call(f"/applications/{app_id}/reviews", {})[0], 403)
         self.assertEqual(
             self.specialist.call("/applications", dict(questionnaire=questionnaire()))[
                 0
@@ -364,29 +439,38 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(self.applicant.call("/applications", {}, csrf=False)[0], 403)
         self.assertEqual(
             self.applicant.call(
-                "/logout", {}, headers={"Origin": "https://evil.example"}
+                "/sessions/current",
+                method="DELETE",
+                headers={"Origin": "https://evil.example"},
             )[0],
             403,
         )
         self.assertEqual(self.applicant.call("/me")[1]["user"]["role"], "APPLICANT")
         _, data = stranger.call(
-            "/auth/code", dict(phone="+79993333333", mode="register")
+            "/sms-challenges", dict(phone="+79993333333", mode="register")
         )
         challenge = data["challengeId"]
         for _ in range(5):
             self.assertEqual(
-                stranger.call(
-                    "/auth/verify", dict(challengeId=challenge, code="000000")
-                )[0],
+                stranger.call("/sessions", dict(challengeId=challenge, code="000000"))[
+                    0
+                ],
                 401,
             )
         self.assertEqual(
-            stranger.call("/auth/verify", dict(challengeId=challenge, code="123456"))[
-                0
-            ],
+            stranger.call("/sessions", dict(challengeId=challenge, code="123456"))[0],
             401,
         )
-        self.applicant.call("/logout", {})
+        self.assertEqual(
+            self.applicant.call("/sessions/current", method="DELETE", csrf=False)[0],
+            403,
+        )
+        self.assertEqual(
+            self.applicant.call("/sessions/current", method="DELETE")[0], 200
+        )
+        self.assertEqual(
+            self.applicant.call("/sessions/current", method="DELETE")[0], 401
+        )
         self.assertEqual(self.applicant.call("/me")[0], 401)
 
     def test_validation_and_applicability_leave_no_rows(self):
@@ -433,13 +517,14 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(len(a["history"]), 2)
         self.assertEqual(
             self.specialist.call(
-                f"/applications/{app_id}/request", dict(**old_command, text="Исправить")
+                f"/applications/{app_id}/supplement-requests",
+                dict(**old_command, text="Исправить"),
             )[0],
             409,
         )
         self.assertEqual(
             self.specialist.call(
-                f"/applications/{app_id}/complete",
+                f"/applications/{app_id}/conclusions",
                 dict(**self.review_command(a), text="Готово"),
             )[0],
             400,
@@ -447,20 +532,21 @@ class WorkflowTest(unittest.TestCase):
         duplicate = [dict(code="5.1", assessment="CONFORMS", comment="")] * 2
         self.assertEqual(
             self.specialist.call(
-                f"/applications/{app_id}/assess",
+                f"/applications/{app_id}/reviews/current",
                 dict(**self.review_command(a), findings=duplicate),
+                method="PATCH",
             )[0],
             400,
         )
         self.assertEqual(
-            self.specialist.call(f"/applications/{app_id}/start", old_command)[0], 409
+            self.specialist.call(f"/applications/{app_id}/reviews", old_command)[0], 409
         )
 
     def test_lost_commit_confirmation_does_not_duplicate_version(self):
         app_id = self.submit()
         original = self.request_supplement(app_id)
         command = self.supplement_command(original)
-        path = f"/applications/{app_id}/supplement"
+        path = f"/applications/{app_id}/versions"
         commit = ApplicationRepository.commit
 
         def lose_confirmation(store):
@@ -490,7 +576,7 @@ class WorkflowTest(unittest.TestCase):
             )
         with self.assertLogs("patent", level="ERROR"):
             self.assertEqual(
-                self.applicant.call(f"/applications/{app_id}/supplement", cmd)[0], 503
+                self.applicant.call(f"/applications/{app_id}/versions", cmd)[0], 503
             )
         a = self.view(app_id)
         self.assertEqual(
@@ -510,11 +596,11 @@ class WorkflowTest(unittest.TestCase):
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
             outcomes = list(
                 pool.map(
-                    lambda c: c.call(f"/applications/{app_id}/supplement", cmd)[0],
+                    lambda c: c.call(f"/applications/{app_id}/versions", cmd)[0],
                     [self.applicant, second],
                 )
             )
-        self.assertEqual(sorted(outcomes), [200, 409])
+        self.assertEqual(sorted(outcomes), [201, 409])
         a = self.view(app_id)
         self.assertEqual(len(a["versions"]), 2)
         self.assertEqual(len(a["history"]), 4)

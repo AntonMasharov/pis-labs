@@ -8,7 +8,7 @@ from datetime import datetime, timedelta, timezone
 from enum import StrEnum
 from uuid import uuid4
 
-PROCESSING_DAYS = 3
+from settings import COUNTRIES, PROCESSING_DAYS
 
 
 def processing_deadline(submitted_at: str) -> str:
@@ -83,7 +83,6 @@ class Assessment(StrEnum):
     NEEDS_CORRECTION = "NEEDS_CORRECTION"
 
 
-COUNTRIES = ["Азербайджан", "Таджикистан", "Узбекистан", "Молдова", "Украина"]
 CODES = ("5.1", "5.2", "5.3")
 STATUSES = {
     ApplicationStatus.SUBMITTED: "Подана",
@@ -176,6 +175,22 @@ class ApplicationVersion:
     id: str = field(default_factory=uid)
     submitted_at: str = field(default_factory=now)
 
+    def has_evidence(self) -> bool:
+        q = self.questionnaire
+        attached = {
+            (d.checklist_code, d.document_kind)
+            for d in self.documents
+            if d.file_content
+        }
+        return (
+            q.has_inn
+            and bool(re.fullmatch(r"[0-9]{12}", q.inn))
+            and all(
+                (code, SupplementValidator.document_kind(code, q)) in attached
+                for code in ("5.1", "5.2")
+            )
+        )
+
 
 @dataclass(frozen=True)
 class SupplementContext:
@@ -232,8 +247,9 @@ class ChecklistPolicy:
             questionnaire.citizenship in COUNTRIES
             and not questionnaire.is_highly_qualified
             and not questionnaire.is_resettlement_participant,
-            "По учебным условиям раздела 5 услуга применима к гражданам Азербайджана, "
-            "Таджикистана, Узбекистана, Молдовы или Украины без двух особых статусов.",
+            "Для услуги нужно гражданство одной из стран перечня ("
+            + ", ".join(COUNTRIES)
+            + ") и отсутствие обоих особых статусов.",
         )
         actions = [
             (
@@ -340,6 +356,12 @@ class SupplementValidator:
             replace(previous[i], id=uid(), attached_at=now())
             for i in command.selected_document_ids
         ]
+        for document in documents:
+            require(
+                document.document_kind
+                == self.document_kind(document.checklist_code, command.questionnaire),
+                "Вид прежнего файла 5.1 не соответствует новой анкете. Снимите отметку переноса и приложите подходящий документ.",
+            )
         documents.extend(
             Document(
                 d.checklist_code,
@@ -356,14 +378,9 @@ class SupplementValidator:
         )
         return documents
 
-    def validate_document(
-        self, item: dict, questionnaire: Questionnaire
-    ) -> NewDocument:
-        """Validate one upload before it enters an immutable version."""
-        require(isinstance(item, dict), "Некорректный файл.")
-        code = item.get("code")
-        require(code in CODES, "Проверьте пункт документа.")
-        kind = {
+    @staticmethod
+    def document_kind(code, questionnaire):
+        return {
             "5.1": (
                 "Документ о знаниях"
                 if questionnaire.has_language_document
@@ -372,6 +389,15 @@ class SupplementValidator:
             "5.2": "Фото 3 × 4 см",
             "5.3": "Документ ИНН",
         }[code]
+
+    def validate_document(
+        self, item: dict, questionnaire: Questionnaire
+    ) -> NewDocument:
+        """Validate one upload before it enters an immutable version."""
+        require(isinstance(item, dict), "Некорректный файл.")
+        code = item.get("code")
+        require(code in CODES, "Проверьте пункт документа.")
+        kind = self.document_kind(code, questionnaire)
         require(
             item.get("kind", kind) == kind,
             "Тип документа не соответствует пункту и анкете.",
@@ -460,9 +486,12 @@ class Review:
             for finding in self.findings
         )
 
-    def can_complete(self):
-        return len(self.findings) == 3 and all(
-            finding.assessment == Assessment.CONFORMS for finding in self.findings
+    def can_complete(self, version: ApplicationVersion):
+        return (
+            version.id == self.version_id
+            and {f.code for f in self.findings if f.assessment == Assessment.CONFORMS}
+            == set(CODES)
+            and version.has_evidence()
         )
 
 
@@ -604,10 +633,11 @@ class Application:
             decision=SupplementRequest(instructions),
         )
 
-    def complete(self, specialist_id, command):
+    def complete(self, specialist_id, command, version: ApplicationVersion):
         review = self.active_review(specialist_id, command)
         require(
-            review.can_complete(), "Сначала сохраните соответствие всех трёх пунктов."
+            version.id == self.version_id and review.can_complete(version),
+            "Для заключения нужны три оценки «Соответствует», документ 5.1 по анкете, фото 5.2 и ИНН в последней версии.",
         )
         conclusion = text(command.get("text"), "Заключение")
         return self._change(
