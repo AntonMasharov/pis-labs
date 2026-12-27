@@ -6,6 +6,10 @@ from pathlib import Path
 
 from domain import (
     Application,
+    ApplicationStatus,
+    Assessment,
+    Role,
+    ReviewState,
     ApplicationVersion,
     ChangeSet,
     ChecklistItem,
@@ -17,7 +21,7 @@ from domain import (
     SupplementRequest,
     User,
     now,
-    processing_deadline,
+    deadline_fields,
     require,
     uid,
 )
@@ -44,10 +48,12 @@ class ApplicationRepository:
         )
         self.db.execute(
             "INSERT OR IGNORE INTO users VALUES (?,?,?,?)",
-            (uid(), specialist_phone, "SPECIALIST", now()),
+            (uid(), specialist_phone, Role.SPECIALIST, now()),
         )
         user = self.one("SELECT * FROM users WHERE phone=?", (specialist_phone,))
-        require(user["role"] == "SPECIALIST", "Телефон специалиста занят заявителем.")
+        require(
+            user["role"] == Role.SPECIALIST, "Телефон специалиста занят заявителем."
+        )
 
     def one(self, sql, params=()):
         row = self.db.execute(sql, params).fetchone()
@@ -75,19 +81,14 @@ class ApplicationRepository:
         )
         require(
             application
-            and (user.role == "SPECIALIST" or application["applicantId"] == user.id),
+            and (user.role == Role.SPECIALIST or application["applicantId"] == user.id),
             "Заявка не найдена.",
             404,
         )
-        self.add_deadline(application)
-        return application
-
-    @staticmethod
-    def add_deadline(application):
-        application["dueAt"] = processing_deadline(application["submittedAt"])
-        application["overdue"] = (
-            application["status"] != "COMPLETED" and now() > application["dueAt"]
+        application.update(
+            deadline_fields(application["submittedAt"], application["status"])
         )
+        return application
 
     def version(self, version_id, content=False):
         version = self.one("SELECT * FROM versions WHERE id=?", (version_id,))
@@ -221,12 +222,14 @@ class ApplicationRepository:
                 row["id"],
                 version["id"],
                 row["specialistId"],
-                row["state"],
+                ReviewState(row["state"]),
                 row["startedAt"],
                 row["assessedAt"],
                 row["revision"],
                 tuple(
-                    Finding(f["code"], f["assessment"], f["comment"], f["id"])
+                    Finding(
+                        f["code"], Assessment(f["assessment"]), f["comment"], f["id"]
+                    )
                     for f in findings
                 ),
             )
@@ -240,7 +243,7 @@ class ApplicationRepository:
         return Application(
             application_id,
             data["applicantId"],
-            data["status"],
+            ApplicationStatus(data["status"]),
             data["submittedAt"],
             version["id"],
             version["number"],
@@ -256,14 +259,14 @@ class ApplicationRepository:
         """Persist a change within the caller's transaction; do not commit here."""
         if not self.db.in_transaction:
             self.begin()
-        if change.applicant_id:
+        if change.version and change.version.number == 1:
             self.db.execute(
                 "INSERT INTO applications VALUES (?,?,?,?)",
                 (
-                    change.application_id,
-                    change.applicant_id,
-                    change.event.new_status,
-                    change.version.submitted_at,
+                    change.application.id,
+                    change.application.applicant_id,
+                    change.application.status,
+                    change.application.submitted_at,
                 ),
             )
         if change.version:
@@ -282,7 +285,7 @@ class ApplicationRepository:
             "INSERT INTO versions VALUES (?,?,?,?,?,?)",
             (
                 version_id,
-                change.application_id,
+                change.application.id,
                 version.request_id,
                 version.number,
                 json.dumps(version.questionnaire.to_payload(), ensure_ascii=False),
@@ -320,7 +323,7 @@ class ApplicationRepository:
 
     def _save_review(self, change: ChangeSet) -> None:
         review = change.review
-        if review.state == "OPEN":
+        if review.state == ReviewState.OPEN:
             self.db.execute(
                 "INSERT INTO reviews VALUES (?,?,?,?,?,?,?)",
                 (
@@ -335,13 +338,13 @@ class ApplicationRepository:
             )
         elif change.decision:
             self.db.execute(
-                "UPDATE reviews SET state=?,revision=revision+1 WHERE id=?",
-                (review.state, review.id),
+                "UPDATE reviews SET state=?,revision=? WHERE id=?",
+                (review.state, review.revision, review.id),
             )
         else:
             self.db.execute(
-                "UPDATE reviews SET state=?,assessedAt=?,revision=revision+1 WHERE id=?",
-                (review.state, review.assessed_at, review.id),
+                "UPDATE reviews SET state=?,assessedAt=?,revision=? WHERE id=?",
+                (review.state, review.assessed_at, review.revision, review.id),
             )
             self.db.execute("DELETE FROM findings WHERE reviewId=?", (review.id,))
             items = {
@@ -381,7 +384,7 @@ class ApplicationRepository:
                 (
                     decision.id,
                     change.review.id,
-                    change.application_id,
+                    change.application.id,
                     decision.conclusion_text,
                     decision.issued_at,
                 ),
@@ -393,7 +396,7 @@ class ApplicationRepository:
             "INSERT INTO status_events VALUES (?,?,?,?,?,?,?,?)",
             (
                 event.id,
-                change.application_id,
+                change.application.id,
                 change.actor_id,
                 event.number,
                 event.previous_status,
@@ -404,5 +407,5 @@ class ApplicationRepository:
         )
         self.db.execute(
             "UPDATE applications SET status=? WHERE id=?",
-            (change.event.new_status, change.application_id),
+            (change.application.status, change.application.id),
         )

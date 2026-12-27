@@ -18,6 +18,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app import create_server
+from repository import ApplicationRepository
 
 
 class Client:
@@ -239,6 +240,59 @@ class WorkflowTest(unittest.TestCase):
             newDocuments=[],
         )
 
+    def test_open_supplement_requires_owner_and_current_request(self):
+        app_id = self.submit()
+        path = f"/applications/{app_id}/supplement"
+        self.assertEqual(self.applicant.call(path)[0], 409)
+        a = self.request_supplement(app_id)
+        self.assertEqual(self.specialist.call(path)[0], 403)
+        other = Client(self.url)
+        other.auth("+79992222222")
+        self.assertEqual(other.call(path)[0], 404)
+        self.assertEqual(other.call(path, {})[0], 400)
+        self.assertEqual(other.call(path, self.supplement_command(a))[0], 404)
+        status, form = self.applicant.call(path)
+        self.assertEqual(status, 200)
+        self.assertEqual(form["request"], a["request"])
+        status, accepted = self.applicant.call(path, self.supplement_command(form))
+        self.assertEqual(status, 200, accepted)
+        self.assertEqual(accepted["latest"]["number"], 2)
+        self.assertIsNone(accepted["review"])
+        self.assertIsNone(accepted["request"])
+        self.assertEqual(accepted["latest"]["reviews"], [])
+        self.assertEqual(
+            accepted["versions"][0]["reviews"][0]["request"], form["request"]
+        )
+        self.assertEqual(accepted["status"], "SUBMITTED")
+        self.assertEqual(accepted["history"][-1]["previousStatus"], "NEEDS_SUPPLEMENT")
+        self.assertEqual(
+            accepted["latest"]["checklist"], self.view(app_id)["latest"]["checklist"]
+        )
+        self.assertEqual(self.applicant.call(path)[0], 409)
+
+    def test_document_kind_derived_from_questionnaire(self):
+        upload = document("5.1")
+        self.assertEqual(
+            self.applicant.call(
+                "/applications",
+                dict(questionnaire=questionnaire(), newDocuments=[upload]),
+            )[0],
+            400,
+        )
+        del upload["kind"]
+        for flag, kind in [(False, "Сертификат"), (True, "Документ о знаниях")]:
+            status, result = self.applicant.call(
+                "/applications",
+                dict(
+                    questionnaire=questionnaire(hasLanguageDocument=flag),
+                    newDocuments=[upload],
+                ),
+            )
+            self.assertEqual(status, 201, result)
+            self.assertEqual(
+                self.view(result["id"])["latest"]["documents"][0]["kind"], kind
+            )
+
     def test_full_workflow_and_persistence(self):
         app_id = self.submit([document()])
         a = self.request_supplement(app_id)
@@ -401,6 +455,29 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(
             self.specialist.call(f"/applications/{app_id}/start", old_command)[0], 409
         )
+
+    def test_lost_commit_confirmation_does_not_duplicate_version(self):
+        app_id = self.submit()
+        original = self.request_supplement(app_id)
+        command = self.supplement_command(original)
+        path = f"/applications/{app_id}/supplement"
+        commit = ApplicationRepository.commit
+
+        def lose_confirmation(store):
+            commit(store)
+            raise sqlite3.OperationalError("Confirmation lost after commit")
+
+        with patch.object(
+            ApplicationRepository, "commit", lose_confirmation
+        ), self.assertLogs("patent", level="ERROR"):
+            status, response = self.applicant.call(path, command)
+        self.assertEqual(status, 503)
+        self.assertIn("проверьте версию", response["error"])
+        self.assertEqual(self.applicant.call(path, command)[0], 409)
+        saved = self.view(app_id)
+        self.assertEqual(len(saved["versions"]), 2)
+        self.assertEqual(len(saved["history"]), 4)
+        self.assertEqual(saved["latest"]["requestId"], original["request"]["id"])
 
     def test_atomic_rollback_and_competing_supplements(self):
         app_id = self.submit([document()])

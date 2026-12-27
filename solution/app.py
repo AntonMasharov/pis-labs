@@ -209,13 +209,21 @@ class Handler(BaseHTTPRequestHandler):
                                 user, app_id
                             ),
                         )
+                    if not post and action == "supplement":
+                        return self.send(
+                            200,
+                            ApplicationQueryService(store).open_supplement(
+                                user, app_id
+                            ),
+                        )
                     if post and action == "supplement":
                         command["applicationId"] = app_id
                         result = SupplementController(store).submit(
                             self.token(), command
                         )
-                        return self.send(200, dict(id=result))
+                        return self.send(200, result)
                     if post and action in ("start", "assess", "request", "complete"):
+                        user = auth.require_specialist(self.token())
                         service = ReviewService(store)
                         operation = {
                             "start": service.start,

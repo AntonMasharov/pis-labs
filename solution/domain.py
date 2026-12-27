@@ -5,6 +5,7 @@ import binascii
 import re
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
+from enum import StrEnum
 from uuid import uuid4
 
 PROCESSING_DAYS = 3
@@ -50,13 +51,45 @@ def text(value, label: str, limit: int = 4000, required: bool = True) -> str:
     return value
 
 
+class Role(StrEnum):
+    APPLICANT = "APPLICANT"
+    SPECIALIST = "SPECIALIST"
+
+
+class ApplicationStatus(StrEnum):
+    SUBMITTED = "SUBMITTED"
+    UNDER_REVIEW = "UNDER_REVIEW"
+    NEEDS_SUPPLEMENT = "NEEDS_SUPPLEMENT"
+    COMPLETED = "COMPLETED"
+
+
+def deadline_fields(submitted_at: str, status: str) -> dict:
+    due_at = processing_deadline(submitted_at)
+    overdue = status != ApplicationStatus.COMPLETED and datetime.now(
+        timezone.utc
+    ) > datetime.fromisoformat(due_at)
+    return dict(dueAt=due_at, overdue=overdue)
+
+
+class ReviewState(StrEnum):
+    OPEN = "OPEN"
+    ASSESSED = "ASSESSED"
+    SUPPLEMENT_REQUESTED = "SUPPLEMENT_REQUESTED"
+    COMPLETED = "COMPLETED"
+
+
+class Assessment(StrEnum):
+    CONFORMS = "CONFORMS"
+    NEEDS_CORRECTION = "NEEDS_CORRECTION"
+
+
 COUNTRIES = ["Азербайджан", "Таджикистан", "Узбекистан", "Молдова", "Украина"]
 CODES = ("5.1", "5.2", "5.3")
 STATUSES = {
-    "SUBMITTED": "Подана",
-    "UNDER_REVIEW": "На проверке",
-    "NEEDS_SUPPLEMENT": "Требует дополнения",
-    "COMPLETED": "Завершена",
+    ApplicationStatus.SUBMITTED: "Подана",
+    ApplicationStatus.UNDER_REVIEW: "На проверке",
+    ApplicationStatus.NEEDS_SUPPLEMENT: "Требует дополнения",
+    ApplicationStatus.COMPLETED: "Завершена",
 }
 KINDS = {
     "5.1": {"Сертификат", "Документ о знаниях"},
@@ -90,7 +123,7 @@ class Questionnaire:
 class User:
     id: str
     phone: str
-    role: str
+    role: Role
     registered_at: str
 
 
@@ -164,7 +197,7 @@ class SupplementCommand:
 @dataclass(frozen=True)
 class Finding:
     code: str
-    assessment: str
+    assessment: Assessment
     comment: str
     id: str = field(default_factory=uid)
 
@@ -186,8 +219,8 @@ class Conclusion:
 @dataclass(frozen=True)
 class StatusEvent:
     number: int
-    previous_status: str | None
-    new_status: str
+    previous_status: ApplicationStatus | None
+    new_status: ApplicationStatus
     occurred_at: str
     comment: str
     id: str = field(default_factory=uid)
@@ -210,11 +243,11 @@ class ChecklistPolicy:
                 "и получить сертификат о знаниях до подачи заявления на патент. "
                 "Приложить сертификат к заявке на проверку комплекта."
             ),
-            "Приложить цветные фотографии 3 × 4 см",
+            "Сделать и приложить цветные фотографии 3 × 4 см",
             (
                 "Указать имеющийся ИНН"
                 if questionnaire.has_inn
-                else "Получить ИНН и сообщить номер в дополнении"
+                else "Получить ИНН в территориальном органе ФНС и сообщить номер в дополнении"
             ),
         ]
         bases = [
@@ -284,7 +317,7 @@ class SupplementValidator:
             command.get("requestId"),
             questionnaire,
             selected,
-            [self.validate_document(item) for item in new],
+            [self.validate_document(item, questionnaire) for item in new],
         )
 
     def validate(
@@ -323,15 +356,25 @@ class SupplementValidator:
         )
         return documents
 
-    def validate_document(self, item: dict) -> NewDocument:
+    def validate_document(
+        self, item: dict, questionnaire: Questionnaire
+    ) -> NewDocument:
         """Validate one upload before it enters an immutable version."""
         require(isinstance(item, dict), "Некорректный файл.")
         code = item.get("code")
+        require(code in CODES, "Проверьте пункт документа.")
+        kind = {
+            "5.1": (
+                "Документ о знаниях"
+                if questionnaire.has_language_document
+                else "Сертификат"
+            ),
+            "5.2": "Фото 3 × 4 см",
+            "5.3": "Документ ИНН",
+        }[code]
         require(
-            code in CODES
-            and isinstance(item.get("kind"), str)
-            and item.get("kind") in KINDS[code],
-            "Проверьте пункт и тип документа.",
+            item.get("kind", kind) == kind,
+            "Тип документа не соответствует пункту и анкете.",
         )
         name = text(item.get("fileName"), "Имя файла", 160)
         require(
@@ -360,7 +403,7 @@ class SupplementValidator:
             name.lower().endswith(extension) and valid,
             "Содержимое файла не соответствует формату.",
         )
-        return NewDocument(code, item["kind"], name, mime, content)
+        return NewDocument(code, kind, name, mime, content)
 
 
 @dataclass(frozen=True)
@@ -368,7 +411,7 @@ class Review:
     id: str
     version_id: str
     specialist_id: str
-    state: str
+    state: ReviewState
     started_at: str
     assessed_at: str | None = None
     revision: int = 0
@@ -386,19 +429,20 @@ class Review:
                 "Неизвестный пункт оценки.",
             )
             require(
-                finding.get("assessment") in ("CONFORMS", "NEEDS_CORRECTION"),
+                finding.get("assessment")
+                in (Assessment.CONFORMS, Assessment.NEEDS_CORRECTION),
                 "Выберите оценку пункта.",
             )
             comment = text(
                 finding.get("comment", ""),
                 "Комментарий",
                 2000,
-                finding["assessment"] == "NEEDS_CORRECTION",
+                finding["assessment"] == Assessment.NEEDS_CORRECTION,
             )
             result.append(
                 Finding(
                     code=finding["code"],
-                    assessment=finding["assessment"],
+                    assessment=Assessment(finding["assessment"]),
                     comment=comment,
                 )
             )
@@ -407,36 +451,36 @@ class Review:
             "Повторяющиеся пункты оценки.",
         )
         return replace(
-            self, findings=tuple(result), state="ASSESSED", assessed_at=now()
+            self, findings=tuple(result), state=ReviewState.ASSESSED, assessed_at=now()
         )
 
     def can_request_supplement(self):
         return len(self.findings) == 3 and any(
-            finding.assessment == "NEEDS_CORRECTION" for finding in self.findings
+            finding.assessment == Assessment.NEEDS_CORRECTION
+            for finding in self.findings
         )
 
     def can_complete(self):
         return len(self.findings) == 3 and all(
-            finding.assessment == "CONFORMS" for finding in self.findings
+            finding.assessment == Assessment.CONFORMS for finding in self.findings
         )
 
 
 @dataclass(frozen=True)
 class ChangeSet:
-    application_id: str
+    application: "Application"
     actor_id: str
     event: StatusEvent | None = None
     version: ApplicationVersion | None = None
     review: Review | None = None
     decision: SupplementRequest | Conclusion | None = None
-    applicant_id: str | None = None
 
 
 @dataclass(frozen=True)
 class Application:
     id: str
     applicant_id: str
-    status: str
+    status: ApplicationStatus
     submitted_at: str
     version_id: str
     version_number: int
@@ -447,38 +491,57 @@ class Application:
     def next_event(self, status, comment):
         return StatusEvent(self.event_number + 1, self.status, status, now(), comment)
 
-    @staticmethod
-    def submit(applicant_id, questionnaire, checklist, documents):
-        return ChangeSet(
-            uid(),
-            applicant_id,
-            StatusEvent(1, None, "SUBMITTED", now(), "Заявка принята"),
-            applicant_id=applicant_id,
-            version=ApplicationVersion(
-                questionnaire=questionnaire,
-                checklist=checklist,
-                documents=documents,
-                number=1,
-                request_id=None,
-            ),
+    @classmethod
+    def submit(cls, applicant_id, questionnaire, checklist, documents):
+        version = ApplicationVersion(1, questionnaire, checklist, documents, None)
+        event = StatusEvent(
+            1, None, ApplicationStatus.SUBMITTED, version.submitted_at, "Заявка принята"
         )
+        application = cls(
+            id=uid(),
+            applicant_id=applicant_id,
+            status=event.new_status,
+            submitted_at=version.submitted_at,
+            version_id=version.id,
+            version_number=version.number,
+            event_number=event.number,
+            request=None,
+            review=None,
+        )
+        return ChangeSet(application, applicant_id, event, version=version)
+
+    def _change(
+        self, actor_id, event=None, *, version=None, review=None, decision=None
+    ):
+        """Keep the original snapshot intact until the transaction succeeds."""
+        if review and self.review:
+            review = replace(review, revision=self.review.revision + 1)
+        updated = replace(
+            self,
+            status=event.new_status if event else self.status,
+            event_number=event.number if event else self.event_number,
+            version_id=version.id if version else self.version_id,
+            version_number=version.number if version else self.version_number,
+            request=decision if isinstance(decision, SupplementRequest) else None,
+            review=review,
+        )
+        return ChangeSet(updated, actor_id, event, version, review, decision)
 
     def accept_supplement(
         self, applicant_id, command: SupplementCommand, checklist, documents
     ):
         require(self.applicant_id == applicant_id, "Заявка не найдена.", 404)
         require(
-            self.status == "NEEDS_SUPPLEMENT"
+            self.status == ApplicationStatus.NEEDS_SUPPLEMENT
             and command.source_version_id == self.version_id
             and self.request
             and command.request_id == self.request.id,
             "Заявка изменилась. Откройте её заново и проверьте принятую версию.",
             409,
         )
-        return ChangeSet(
-            self.id,
+        return self._change(
             applicant_id,
-            self.next_event("SUBMITTED", "Принято дополнение"),
+            self.next_event(ApplicationStatus.SUBMITTED, "Принято дополнение"),
             version=ApplicationVersion(
                 questionnaire=command.questionnaire,
                 checklist=checklist,
@@ -490,21 +553,23 @@ class Application:
 
     def start_review(self, specialist_id, version_id):
         require(
-            self.status == "SUBMITTED" and self.version_id == version_id,
+            self.status == ApplicationStatus.SUBMITTED
+            and self.version_id == version_id,
             "Эту версию уже проверяют или заявка изменилась. Обновите страницу.",
             409,
         )
-        return ChangeSet(
-            self.id,
+        return self._change(
             specialist_id,
-            self.next_event("UNDER_REVIEW", "Специалист начал проверку"),
-            review=Review(uid(), version_id, specialist_id, "OPEN", now()),
+            self.next_event(
+                ApplicationStatus.UNDER_REVIEW, "Специалист начал проверку"
+            ),
+            review=Review(uid(), version_id, specialist_id, ReviewState.OPEN, now()),
         )
 
     def active_review(self, specialist_id, command):
         review = self.review
         require(
-            self.status == "UNDER_REVIEW"
+            self.status == ApplicationStatus.UNDER_REVIEW
             and review
             and review.specialist_id == specialist_id,
             "Проверка недоступна этому специалисту.",
@@ -520,8 +585,7 @@ class Application:
 
     def save_assessment(self, specialist_id, command):
         review = self.active_review(specialist_id, command)
-        return ChangeSet(
-            self.id,
+        return self._change(
             specialist_id,
             review=review.assess(command.get("findings")),
         )
@@ -533,11 +597,10 @@ class Application:
             "Сначала сохраните оценки всех трёх пунктов с хотя бы одним недостатком.",
         )
         instructions = text(command.get("text"), "Инструкции по дополнению")
-        return ChangeSet(
-            self.id,
+        return self._change(
             specialist_id,
-            self.next_event("NEEDS_SUPPLEMENT", instructions),
-            review=replace(review, state="SUPPLEMENT_REQUESTED"),
+            self.next_event(ApplicationStatus.NEEDS_SUPPLEMENT, instructions),
+            review=replace(review, state=ReviewState.SUPPLEMENT_REQUESTED),
             decision=SupplementRequest(instructions),
         )
 
@@ -547,10 +610,11 @@ class Application:
             review.can_complete(), "Сначала сохраните соответствие всех трёх пунктов."
         )
         conclusion = text(command.get("text"), "Заключение")
-        return ChangeSet(
-            self.id,
+        return self._change(
             specialist_id,
-            self.next_event("COMPLETED", "Выдано заключение о комплектности"),
-            review=replace(review, state="COMPLETED"),
+            self.next_event(
+                ApplicationStatus.COMPLETED, "Выдано заключение о комплектности"
+            ),
+            review=replace(review, state=ReviewState.COMPLETED),
             decision=Conclusion(conclusion),
         )

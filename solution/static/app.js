@@ -253,24 +253,15 @@ class SupplementForm {
         if (!file.size || file.size > 5 * 1024 * 1024)
           throw new Error("Файл пуст или больше 5 МБ: " + file.name);
         const content = await readFileContent(file);
-        const kind =
-          code === "5.1"
-            ? questionnaire.hasLanguageDocument
-              ? "Документ о знаниях"
-              : "Сертификат"
-            : code === "5.2"
-              ? "Фото 3 × 4 см"
-              : "Документ ИНН";
         newDocuments.push({
           code,
-          kind,
           fileName: file.name,
           mediaType: file.type,
           content,
         });
       }
     }
-    const command = {
+    this.command = {
       questionnaire,
       newDocuments,
       selectedDocumentIds: [
@@ -279,22 +270,33 @@ class SupplementForm {
     };
     let path = "/applications";
     if (this.application) {
-      command.sourceVersionId = this.application.latest.id;
-      command.requestId = this.application.request.id;
+      this.command.sourceVersionId = this.application.latest.id;
+      this.command.requestId = this.application.request.id;
       path += `/${this.application.id}/supplement`;
     }
-    const result = await api(path, command);
-    this.showResult(result);
+    try {
+      const result = await api(path, this.command);
+      this.showResult(result);
+    } catch (error) {
+      if (error instanceof TypeError || error instanceof SyntaxError)
+        throw new Error(
+          "Нет подтверждения приёма. Перед повторной отправкой откройте список заявок и проверьте версию и историю.",
+        );
+      throw error;
+    } finally {
+      this.command = null;
+    }
   }
 
   showResult(result) {
-    notify(
-      this.application
-        ? "Дополнение принято. Создана новая версия."
-        : "Заявка принята и доступна специалисту.",
-      true,
-    );
-    location.hash = "application/" + result.id;
+    if (this.application) {
+      history.pushState(null, "", "#application/" + result.id);
+      renderApplication(result);
+      notify("Дополнение принято. Версия " + result.latest.number + ".", true);
+    } else {
+      notify("Заявка принята и доступна специалисту.", true);
+      location.hash = "application/" + result.id;
+    }
   }
 }
 
@@ -392,7 +394,11 @@ function assessmentLabel(assessment) {
 }
 
 async function applicationDetail(id) {
-  const a = await api("/applications/" + id);
+  renderApplication(await api("/applications/" + id));
+}
+
+function renderApplication(a) {
+  const id = a.id;
   const specialist = state.user.role === "SPECIALIST";
   const assessments = a.latest.reviews.flatMap((r) => r.findings);
   shell(`<div class="page-head"><div><div class="eyebrow">Заявка № ${shortId(a.id)}</div><h1>Подготовка комплекта</h1><p class="muted">Подана ${formatDate(a.submittedAt)}<br>${deadlineHtml(a)}${specialist ? " · " + escapeHtml(a.applicantPhone) : ""}</p></div>${badge(a.status)}</div>
@@ -450,11 +456,7 @@ async function route() {
   try {
     if (page === "application" && id) return await applicationDetail(id);
     if (page === "supplement" && id && state.user.role === "APPLICANT") {
-      const a = await api("/applications/" + id);
-      if (a.status !== "NEEDS_SUPPLEMENT")
-        throw new Error(
-          "Дополнение сейчас недоступно. Откройте актуальную заявку.",
-        );
+      const a = await api("/applications/" + id + "/supplement");
       return applicationForm(a);
     }
     if (page === "new" && state.user.role === "APPLICANT")

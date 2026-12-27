@@ -7,12 +7,15 @@ import time
 
 from domain import (
     Application,
+    ApplicationStatus,
+    Role,
     Session,
     User,
     SupplementCommand,
     ChecklistPolicy,
     DomainError,
     SupplementValidator,
+    deadline_fields,
     now,
     require,
     text,
@@ -117,7 +120,7 @@ class SessionService:
             "Этот телефон зарегистрирован. Выберите «Вход».",
             409,
         )
-        user = User(uid(), phone, "APPLICANT", now())
+        user = User(uid(), phone, Role.APPLICANT, now())
         self.store.db.execute(
             "INSERT INTO users(id,phone,role,registeredAt) VALUES (?,?,?,?)",
             (user.id, user.phone, user.role, user.registered_at),
@@ -127,7 +130,7 @@ class SessionService:
     def login(self, phone) -> User:
         row = self.store.one("SELECT * FROM users WHERE phone=?", (phone,))
         require(row, "Телефон не зарегистрирован. Выберите «Регистрация».", 401)
-        return User(row["id"], row["phone"], row["role"], row["registeredAt"])
+        return User(row["id"], row["phone"], Role(row["role"]), row["registeredAt"])
 
     def require_session(self, token) -> Session:
         row = self.store.one(
@@ -136,16 +139,20 @@ class SessionService:
         )
         message = "Сеанс завершён. Войдите заново."
         require(row, message, 401)
-        user = User(row["userId"], row["phone"], row["role"], row["registeredAt"])
+        user = User(row["userId"], row["phone"], Role(row["role"]), row["registeredAt"])
         session = Session(row["tokenHash"], user, row["csrf"], row["expiresAt"])
         require(session.isValid(time.time()), message, 401)
         return session
 
     def require_applicant(self, session_token):
-        return self.require_role(self.require_session(session_token).user, "APPLICANT")
+        return self.require_role(
+            self.require_session(session_token).user, Role.APPLICANT
+        )
 
     def require_specialist(self, session_token):
-        return self.require_role(self.require_session(session_token).user, "SPECIALIST")
+        return self.require_role(
+            self.require_session(session_token).user, Role.SPECIALIST
+        )
 
     @staticmethod
     def require_role(user, role):
@@ -158,7 +165,7 @@ class SubmissionService:
         self.store = repository
 
     def submit(self, user, command):
-        SessionService.require_role(user, "APPLICANT")
+        SessionService.require_role(user, Role.APPLICANT)
         validator = SupplementValidator()
         parsed = validator.parse(command)
         documents = validator.validate(parsed)
@@ -167,25 +174,37 @@ class SubmissionService:
         change = Application.submit(user.id, questionnaire, checklist, documents)
         self.store.save(change)
         self.store.commit()
-        return change.application_id
+        return change.application.id
 
 
 class SupplementService:
     def __init__(self, repository):
         self.store = repository
 
-    def submit(self, user: User, command: SupplementCommand):
-        SessionService.require_role(user, "APPLICANT")
+    def submit(self, user: User, payload: dict):
+        SessionService.require_role(user, Role.APPLICANT)
+        source_id = text(payload.get("sourceVersionId"), "Исходная версия", 80)
         context = self.store.load_supplement_context(
-            command.application_id, user, command.source_version_id
+            payload["applicationId"], user, source_id
         )
-        documents = SupplementValidator().validate(command, context)
+        validator = SupplementValidator()
+        command: SupplementCommand = validator.parse(payload)
+        text(command.request_id, "Запрос дополнения", 80)
+        documents = validator.validate(command, context)
         checklist = ChecklistPolicy().calculate(command.questionnaire)
-        application = self.store.begin_and_lock(command.application_id, user)
-        change = application.accept_supplement(user.id, command, checklist, documents)
-        self.store.save(change)
-        self.store.commit()
-        return change.application_id
+        try:
+            application = self.store.begin_and_lock(command.application_id, user)
+            change = application.accept_supplement(
+                user.id, command, checklist, documents
+            )
+            self.store.save(change)
+            # Read our own version under the lock, before another review can start.
+            result = self.store.view(change.application.id, user)
+            self.store.commit()
+        except Exception:
+            self.store.rollback_if_active()
+            raise
+        return result
 
 
 class SupplementController:
@@ -194,11 +213,7 @@ class SupplementController:
 
     def submit(self, session_token, command):
         user = SessionService(self.store).require_applicant(session_token)
-        text(command.get("sourceVersionId"), "Исходная версия", 80)
-        text(command.get("requestId"), "Запрос дополнения", 80)
-        return SupplementService(self.store).submit(
-            user, SupplementValidator().parse(command)
-        )
+        return SupplementService(self.store).submit(user, command)
 
 
 class ReviewService:
@@ -225,7 +240,7 @@ class ReviewService:
         return self._apply(user, application_id, Application.complete, command)
 
     def _apply(self, user: User, application_id, operation, argument):
-        SessionService.require_role(user, "SPECIALIST")
+        SessionService.require_role(user, Role.SPECIALIST)
         application = self.store.begin_and_lock_for_review(application_id, user)
         change = operation(application, user.id, argument)
         self.store.save(change)
@@ -241,16 +256,16 @@ class ApplicationQueryService:
         return self._select(user, "a.status='COMPLETED'")
 
     def listPending(self, user: User):
-        SessionService.require_role(user, "SPECIALIST")
+        SessionService.require_role(user, Role.SPECIALIST)
         return self._select(user, "a.status!='COMPLETED'")
 
     def list_applications(self, user: User):
-        if user.role == "SPECIALIST":
+        if user.role == Role.SPECIALIST:
             return self.listPending(user)
         return self._select(user, "1")
 
     def _select(self, user, condition):
-        specialist = user.role == "SPECIALIST"
+        specialist = user.role == Role.SPECIALIST
         fields = "a.*,u.phone AS applicantPhone" if specialist else "a.*"
         query = f"SELECT {fields} FROM applications a JOIN users u ON u.id=a.applicantId WHERE {condition}"
         params = ()
@@ -261,7 +276,9 @@ class ApplicationQueryService:
             query + " ORDER BY a.submittedAt DESC,a.id", params
         )
         for application in applications:
-            self.store.add_deadline(application)
+            application.update(
+                deadline_fields(application["submittedAt"], application["status"])
+            )
         return applications
 
     def dashboard(self, user, completed):
@@ -276,11 +293,22 @@ class ApplicationQueryService:
         )
         stats = (
             self.store.one(query)
-            if user.role == "SPECIALIST"
+            if user.role == Role.SPECIALIST
             else self.store.one(query + " WHERE applicantId=?", (user.id,))
         )
         self.store.commit()
         return dict(applications=applications, stats=stats)
+
+    def open_supplement(self, user: User, application_id):
+        SessionService.require_role(user, Role.APPLICANT)
+        application = self.get_own_application(user, application_id)
+        require(
+            application["status"] == ApplicationStatus.NEEDS_SUPPLEMENT
+            and application["request"],
+            "Дополнение сейчас недоступно. Откройте актуальную заявку.",
+            409,
+        )
+        return application
 
     def get_own_application(self, user, application_id):
         # A read transaction keeps versions, status and history in a consistent snapshot.
