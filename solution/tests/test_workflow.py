@@ -11,6 +11,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -115,6 +116,55 @@ class WorkflowTest(unittest.TestCase):
         status, data = (client or self.applicant).call("/applications/" + app_id)
         self.assertEqual(status, 200, data)
         return data
+
+    def test_decisions_preserve_assessment_time(self):
+        for action in ("request", "complete"):
+            with self.subTest(action=action):
+                app_id = self.submit()
+                self.assertIsNone(self.start(app_id)["review"]["assessedAt"])
+                stamp = "2026-12-01T10:00:00+00:00"
+                with patch("domain.now", return_value=stamp):
+                    a = self.assess(app_id, action == "request")
+                self.assertEqual(a["review"]["assessedAt"], stamp)
+                status, result = self.specialist.call(
+                    f"/applications/{app_id}/{action}",
+                    dict(**self.review_command(a), text="Решение специалиста"),
+                )
+                self.assertEqual(status, 200, result)
+                self.assertEqual(self.view(app_id)["review"]["assessedAt"], stamp)
+
+    def test_dashboard_queue_archive_and_owner_scope(self):
+        done = self.submit()
+        self.start(done)
+        a = self.assess(done)
+        status, result = self.specialist.call(
+            f"/applications/{done}/complete",
+            dict(**self.review_command(a), text="Комплект готов"),
+        )
+        self.assertEqual(status, 200, result)
+        pending = self.submit()
+        self.request_supplement(pending)
+        for client, expected in [
+            (self.applicant, {pending, done}),
+            (self.specialist, {pending}),
+        ]:
+            for path, ids in [
+                ("/applications", expected),
+                ("/applications/completed", {done}),
+            ]:
+                status, data = client.call(path)
+                self.assertEqual(status, 200, data)
+                self.assertEqual({a["id"] for a in data["applications"]}, ids)
+                self.assertEqual(
+                    data["stats"], dict(active=1, corrections=1, completed=1)
+                )
+        stranger = Client(self.url)
+        stranger.auth("+79992222222")
+        for path in ("/applications", "/applications/completed"):
+            status, data = stranger.call(path)
+            self.assertEqual(status, 200, data)
+            self.assertEqual(data["applications"], [])
+            self.assertEqual(data["stats"], dict(active=0, corrections=0, completed=0))
 
     def test_processing_deadline(self):
         app_id = self.submit()

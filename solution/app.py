@@ -144,11 +144,12 @@ class Handler(BaseHTTPRequestHandler):
                             "Set-Cookie": f"session={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=86400"
                         },
                     )
-                user = auth.require_session(self.token())
+                session = auth.require_session(self.token())
+                user = session.user
                 if post:
                     require(
                         hmac.compare_digest(
-                            self.headers.get("X-CSRF-Token", ""), user["csrf"]
+                            self.headers.get("X-CSRF-Token", ""), session.csrf
                         ),
                         "Обновите страницу и повторите действие.",
                         403,
@@ -157,8 +158,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send(
                         200,
                         dict(
-                            user={k: user[k] for k in ("id", "phone", "role")},
-                            csrf=user["csrf"],
+                            user=dict(id=user.id, phone=user.phone, role=user.role),
+                            csrf=session.csrf,
                             countries=COUNTRIES,
                             kinds={k: sorted(v) for k, v in KINDS.items()},
                             statuses=STATUSES,
@@ -166,7 +167,7 @@ class Handler(BaseHTTPRequestHandler):
                     )
                 if post and path == "/api/logout":
                     store.db.execute(
-                        "DELETE FROM sessions WHERE tokenHash=?", (user["tokenHash"],)
+                        "DELETE FROM sessions WHERE tokenHash=?", (session.token_hash,)
                     )
                     return self.send(
                         200,
@@ -177,11 +178,15 @@ class Handler(BaseHTTPRequestHandler):
                     )
                 if post and path == "/api/checklist":
                     SessionService.require_role(user, "APPLICANT")
-                    questionnaire, _ = SupplementValidator().validate(
-                        dict(questionnaire=command.get("questionnaire"))
-                    )
+                    questionnaire = SupplementValidator().parse_questionnaire(command)
+                    checklist = ChecklistPolicy().calculate(questionnaire)
                     return self.send(
-                        200, dict(checklist=ChecklistPolicy().calculate(questionnaire))
+                        200, dict(checklist=[item.to_payload() for item in checklist])
+                    )
+                if path == "/api/applications/completed" and not post:
+                    return self.send(
+                        200,
+                        ApplicationQueryService(store).dashboard(user, completed=True),
                     )
                 if path == "/api/applications":
                     if post:
@@ -189,11 +194,7 @@ class Handler(BaseHTTPRequestHandler):
                         return self.send(201, dict(id=app_id))
                     return self.send(
                         200,
-                        dict(
-                            applications=ApplicationQueryService(
-                                store
-                            ).list_applications(user)
-                        ),
+                        ApplicationQueryService(store).dashboard(user, completed=False),
                     )
                 match = re.fullmatch(
                     r"/api/applications/([a-f0-9-]+)(?:/(supplement|start|assess|request|complete))?",
@@ -215,9 +216,14 @@ class Handler(BaseHTTPRequestHandler):
                         )
                         return self.send(200, dict(id=result))
                     if post and action in ("start", "assess", "request", "complete"):
-                        result = ReviewService(store).execute(
-                            action, user, app_id, command
-                        )
+                        service = ReviewService(store)
+                        operation = {
+                            "start": service.start,
+                            "assess": service.save_assessment,
+                            "request": service.request_supplement,
+                            "complete": service.complete,
+                        }[action]
+                        result = operation(user, app_id, command)
                         return self.send(200, dict(id=result))
                 match = re.fullmatch(r"/api/documents/([a-f0-9-]+)", path)
                 if match and not post:

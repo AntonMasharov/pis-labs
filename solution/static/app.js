@@ -24,7 +24,6 @@ const titles = {
 const state = {
   user: null,
   csrf: "",
-  applications: [],
   mode: "login",
   challenge: null,
   phone: "",
@@ -51,9 +50,7 @@ const brand =
   '<div class="brand"><span class="brand-icon">✓</span>Комплект</div>';
 
 function deadlineHtml(application) {
-  const overdue =
-    application.status !== "COMPLETED" &&
-    Date.now() > Date.parse(application.dueAt);
+  const { overdue } = application;
   const label = overdue ? "Срок истёк" : "Срок исполнения";
   return `<span class="${overdue ? "deadline-overdue" : ""}">${label}: до ${formatDate(application.dueAt)}</span>`;
 }
@@ -182,18 +179,13 @@ function shell(content, active = "all") {
 
 async function dashboard(completed = false) {
   const specialist = state.user.role === "SPECIALIST";
-  const result = await api("/applications");
-  state.applications = result.applications;
-  const all = state.applications;
-  const shown = all.filter((a) =>
-    completed
-      ? a.status === "COMPLETED"
-      : !specialist || a.status !== "COMPLETED",
+  const { applications: shown, stats } = await api(
+    completed ? "/applications/completed" : "/applications",
   );
   shell(
     `<div class="page-head"><div><div class="eyebrow">${specialist ? "Проверка комплектов" : "Ваши документы"}</div><h1>${completed ? "Оказанные услуги" : specialist ? "Очередь заявок" : "Мои заявки"}</h1><p class="muted">${completed ? "Завершённые обращения и выданные заключения." : specialist ? "Проверьте документы и помогите заявителю собрать полный комплект." : "Все обращения, документы и результаты — в одном кабинете."}</p></div><button id="refresh" class="secondary">Обновить</button></div>
     ${!specialist && !completed ? `<section class="panel hero"><div class="eyebrow">Одна услуга · Три пункта</div><h2>Подготовьте комплект для патента</h2><p>Сертификат о знаниях, цветные фотографии и ИНН. Заполните анкету — мы подскажем, что нужно именно вам.</p><a class="button" href="#new">Начать подготовку <span>→</span></a><div class="steps"><div class="step"><b>01 / Заполните анкету</b>Определим перечень</div><div class="step"><b>02 / Приложите документы</b>Специалист проверит комплект</div><div class="step"><b>03 / Получите заключение</b>Результат сохранится в кабинете</div></div></section>` : ""}
-    <div class="stats"><div class="stat"><b>${all.filter((a) => a.status !== "COMPLETED").length}</b><span>В работе</span></div><div class="stat"><b>${all.filter((a) => a.status === "NEEDS_SUPPLEMENT").length}</b><span>Требуют дополнения</span></div><div class="stat"><b>${all.filter((a) => a.status === "COMPLETED").length}</b><span>Завершены</span></div></div>
+    <div class="stats"><div class="stat"><b>${stats.active}</b><span>В работе</span></div><div class="stat"><b>${stats.corrections}</b><span>Требуют дополнения</span></div><div class="stat"><b>${stats.completed}</b><span>Завершены</span></div></div>
     <section class="panel"><h2>${completed ? "Архив результатов" : specialist ? "Ожидают действий" : "Обращения"}</h2>${shown.length ? shown.map((a) => `<article class="list-item"><div><h3><a href="#application/${a.id}">Подготовка комплекта · № ${shortId(a.id)}</a></h3><div class="meta">Подана ${formatDate(a.submittedAt)}<br>${deadlineHtml(a)}${specialist ? " · " + escapeHtml(a.applicantPhone) : ""}</div></div><div class="right">${badge(a.status)}<a href="#application/${a.id}">Открыть →</a></div></article>`).join("") : `<div class="empty"><b>${completed ? "Завершённых услуг пока нет" : "Заявок пока нет"}</b><span class="muted">${specialist ? "Новые обращения появятся здесь после подачи." : completed ? "Выданное заключение появится здесь после проверки." : "Начните с анкеты: это займёт несколько минут."}</span></div>`}</section>`,
     completed ? "completed" : "all",
   );

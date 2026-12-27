@@ -3,7 +3,7 @@
 import base64
 import binascii
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
@@ -86,8 +86,115 @@ class Questionnaire:
         }
 
 
+@dataclass(frozen=True)
+class User:
+    id: str
+    phone: str
+    role: str
+    registered_at: str
+
+
+@dataclass(frozen=True)
+class Session:
+    token_hash: str
+    user: User
+    csrf: str
+    expires_at: float
+
+    def isValid(self, timestamp: float) -> bool:
+        return self.expires_at > timestamp
+
+
+@dataclass(frozen=True)
+class ChecklistItem:
+    code: str
+    required_action: str
+    basis: str
+    id: str = field(default_factory=uid)
+
+    def to_payload(self):
+        return dict(
+            code=self.code, requiredAction=self.required_action, basis=self.basis
+        )
+
+
+@dataclass(frozen=True)
+class NewDocument:
+    checklist_code: str
+    document_kind: str
+    file_name: str
+    media_type: str
+    file_content: bytes
+
+
+@dataclass(frozen=True)
+class Document(NewDocument):
+    id: str = field(default_factory=uid)
+    attached_at: str = field(default_factory=now)
+
+
+@dataclass(frozen=True)
+class ApplicationVersion:
+    number: int
+    questionnaire: Questionnaire
+    checklist: list[ChecklistItem]
+    documents: list[Document]
+    request_id: str | None
+    id: str = field(default_factory=uid)
+    submitted_at: str = field(default_factory=now)
+
+
+@dataclass(frozen=True)
+class SupplementContext:
+    application_id: str
+    applicant_id: str
+    source_version: ApplicationVersion
+
+
+@dataclass(frozen=True)
+class SupplementCommand:
+    application_id: str | None
+    source_version_id: str | None
+    request_id: str | None
+    questionnaire: Questionnaire
+    selected_document_ids: list[str]
+    new_documents: list[NewDocument]
+
+
+@dataclass(frozen=True)
+class Finding:
+    code: str
+    assessment: str
+    comment: str
+    id: str = field(default_factory=uid)
+
+
+@dataclass(frozen=True)
+class SupplementRequest:
+    instructions: str
+    id: str = field(default_factory=uid)
+    requested_at: str = field(default_factory=now)
+
+
+@dataclass(frozen=True)
+class Conclusion:
+    conclusion_text: str
+    id: str = field(default_factory=uid)
+    issued_at: str = field(default_factory=now)
+
+
+@dataclass(frozen=True)
+class StatusEvent:
+    number: int
+    previous_status: str | None
+    new_status: str
+    occurred_at: str
+    comment: str
+    id: str = field(default_factory=uid)
+
+
 class ChecklistPolicy:
-    def calculate(self, questionnaire: Questionnaire) -> list[dict]:
+    def calculate(self, questionnaire: Questionnaire) -> list[ChecklistItem]:
         require(
             questionnaire.citizenship in COUNTRIES
             and not questionnaire.is_highly_qualified
@@ -125,7 +232,7 @@ class ChecklistPolicy:
             ),
         ]
         return [
-            dict(code=code, requiredAction=action, basis=basis)
+            ChecklistItem(code, action, basis)
             for code, action, basis in zip(CODES, actions, bases)
         ]
 
@@ -135,7 +242,7 @@ class SupplementValidator:
     MAX_FILES = 12
     MAX_TOTAL_SIZE = 15 * 1024 * 1024
 
-    def validate(self, command, context=None):
+    def parse_questionnaire(self, command) -> Questionnaire:
         require(isinstance(command, dict), "Ожидается объект заявления.")
         raw = command.get("questionnaire")
         require(isinstance(raw, dict), "Заполните анкету.")
@@ -156,7 +263,10 @@ class SupplementValidator:
             "ИНН физического лица должен содержать 12 цифр.",
         )
         require(raw["hasInn"] or not inn, "Уберите номер ИНН или отметьте его наличие.")
-        questionnaire = Questionnaire(country, *(raw[flag] for flag in flags), inn)
+        return Questionnaire(country, *(raw[flag] for flag in flags), inn)
+
+    def parse(self, command) -> SupplementCommand:
+        questionnaire = self.parse_questionnaire(command)
         selected = command.get("selectedDocumentIds", [])
         new = command.get("newDocuments", [])
         require(
@@ -164,24 +274,56 @@ class SupplementValidator:
             "Некорректный выбор прежних файлов.",
         )
         require(len(selected) == len(set(selected)), "Файлы выбраны повторно.")
-        previous = {d["id"]: d for d in context["documents"]} if context else {}
-        require(
-            set(selected) <= previous.keys(),
-            "Выбранный файл не принадлежит исходной версии.",
-        )
         require(
             isinstance(new, list) and len(new) + len(selected) <= self.MAX_FILES,
             "В версии допускается до 12 файлов.",
         )
-        documents = [dict(previous[i]) for i in selected]
-        documents.extend(self.validate_document(item) for item in new)
+        return SupplementCommand(
+            command.get("applicationId"),
+            command.get("sourceVersionId"),
+            command.get("requestId"),
+            questionnaire,
+            selected,
+            [self.validate_document(item) for item in new],
+        )
+
+    def validate(
+        self, command: SupplementCommand, context: SupplementContext | None = None
+    ) -> list[Document]:
+        previous = {}
+        if context:
+            require(
+                command.application_id == context.application_id
+                and command.source_version_id == context.source_version.id,
+                "Исходная версия не найдена в этой заявке.",
+                409,
+            )
+            previous = {d.id: d for d in context.source_version.documents}
         require(
-            sum(len(d["content"]) for d in documents) <= self.MAX_TOTAL_SIZE,
+            set(command.selected_document_ids) <= previous.keys(),
+            "Выбранный файл не принадлежит исходной версии.",
+        )
+        documents = [
+            replace(previous[i], id=uid(), attached_at=now())
+            for i in command.selected_document_ids
+        ]
+        documents.extend(
+            Document(
+                d.checklist_code,
+                d.document_kind,
+                d.file_name,
+                d.media_type,
+                d.file_content,
+            )
+            for d in command.new_documents
+        )
+        require(
+            sum(len(d.file_content) for d in documents) <= self.MAX_TOTAL_SIZE,
             "Общий размер файлов версии — до 15 МБ.",
         )
-        return questionnaire, documents
+        return documents
 
-    def validate_document(self, item: dict) -> dict:
+    def validate_document(self, item: dict) -> NewDocument:
         """Validate one upload before it enters an immutable version."""
         require(isinstance(item, dict), "Некорректный файл.")
         code = item.get("code")
@@ -218,26 +360,19 @@ class SupplementValidator:
             name.lower().endswith(extension) and valid,
             "Содержимое файла не соответствует формату.",
         )
-        return dict(
-            code=code, kind=item["kind"], fileName=name, mediaType=mime, content=content
-        )
+        return NewDocument(code, item["kind"], name, mime, content)
 
 
-@dataclass
-class ChangeSet:
-    application_id: str
-    actor_id: str
-    status: str | None = None
-    comment: str = ""
-    version: dict | None = None
-    review: dict | None = None
-    decision: dict | None = None
-    applicant_id: str | None = None
-
-
-@dataclass
+@dataclass(frozen=True)
 class Review:
-    data: dict
+    id: str
+    version_id: str
+    specialist_id: str
+    state: str
+    started_at: str
+    assessed_at: str | None = None
+    revision: int = 0
+    findings: tuple[Finding, ...] = ()
 
     def assess(self, findings):
         require(
@@ -261,119 +396,134 @@ class Review:
                 finding["assessment"] == "NEEDS_CORRECTION",
             )
             result.append(
-                dict(
+                Finding(
                     code=finding["code"],
                     assessment=finding["assessment"],
                     comment=comment,
                 )
             )
         require(
-            len({finding["code"] for finding in result}) == len(result),
+            len({finding.code for finding in result}) == len(result),
             "Повторяющиеся пункты оценки.",
         )
-        return result
+        return replace(
+            self, findings=tuple(result), state="ASSESSED", assessed_at=now()
+        )
 
     def can_request_supplement(self):
-        return len(self.data["findings"]) == 3 and any(
-            finding["assessment"] == "NEEDS_CORRECTION"
-            for finding in self.data["findings"]
+        return len(self.findings) == 3 and any(
+            finding.assessment == "NEEDS_CORRECTION" for finding in self.findings
         )
 
     def can_complete(self):
-        return len(self.data["findings"]) == 3 and all(
-            finding["assessment"] == "CONFORMS" for finding in self.data["findings"]
+        return len(self.findings) == 3 and all(
+            finding.assessment == "CONFORMS" for finding in self.findings
         )
 
 
-@dataclass
+@dataclass(frozen=True)
+class ChangeSet:
+    application_id: str
+    actor_id: str
+    event: StatusEvent | None = None
+    version: ApplicationVersion | None = None
+    review: Review | None = None
+    decision: SupplementRequest | Conclusion | None = None
+    applicant_id: str | None = None
+
+
+@dataclass(frozen=True)
 class Application:
-    data: dict
+    id: str
+    applicant_id: str
+    status: str
+    submitted_at: str
+    version_id: str
+    version_number: int
+    event_number: int
+    request: SupplementRequest | None
+    review: Review | None
+
+    def next_event(self, status, comment):
+        return StatusEvent(self.event_number + 1, self.status, status, now(), comment)
 
     @staticmethod
     def submit(applicant_id, questionnaire, checklist, documents):
         return ChangeSet(
             uid(),
             applicant_id,
-            "SUBMITTED",
-            "Заявка принята",
+            StatusEvent(1, None, "SUBMITTED", now(), "Заявка принята"),
             applicant_id=applicant_id,
-            version=dict(
+            version=ApplicationVersion(
                 questionnaire=questionnaire,
                 checklist=checklist,
                 documents=documents,
                 number=1,
-                requestId=None,
+                request_id=None,
             ),
         )
 
     def accept_supplement(
-        self, applicant_id, command, questionnaire, checklist, documents
+        self, applicant_id, command: SupplementCommand, checklist, documents
     ):
-        application = self.data
-        require(application["applicantId"] == applicant_id, "Заявка не найдена.", 404)
+        require(self.applicant_id == applicant_id, "Заявка не найдена.", 404)
         require(
-            application["status"] == "NEEDS_SUPPLEMENT"
-            and command.get("sourceVersionId") == application["latest"]["id"]
-            and application["request"]
-            and command.get("requestId") == application["request"]["id"],
+            self.status == "NEEDS_SUPPLEMENT"
+            and command.source_version_id == self.version_id
+            and self.request
+            and command.request_id == self.request.id,
             "Заявка изменилась. Откройте её заново и проверьте принятую версию.",
             409,
         )
         return ChangeSet(
-            application["id"],
+            self.id,
             applicant_id,
-            "SUBMITTED",
-            "Принято дополнение",
-            version=dict(
-                questionnaire=questionnaire,
+            self.next_event("SUBMITTED", "Принято дополнение"),
+            version=ApplicationVersion(
+                questionnaire=command.questionnaire,
                 checklist=checklist,
                 documents=documents,
-                number=application["latest"]["number"] + 1,
-                requestId=application["request"]["id"],
+                number=self.version_number + 1,
+                request_id=self.request.id,
             ),
         )
 
     def start_review(self, specialist_id, version_id):
         require(
-            self.data["status"] == "SUBMITTED"
-            and self.data["latest"]["id"] == version_id,
+            self.status == "SUBMITTED" and self.version_id == version_id,
             "Эту версию уже проверяют или заявка изменилась. Обновите страницу.",
             409,
         )
         return ChangeSet(
-            self.data["id"],
+            self.id,
             specialist_id,
-            "UNDER_REVIEW",
-            "Специалист начал проверку",
-            review=dict(
-                id=uid(), versionId=version_id, specialistId=specialist_id, state="OPEN"
-            ),
+            self.next_event("UNDER_REVIEW", "Специалист начал проверку"),
+            review=Review(uid(), version_id, specialist_id, "OPEN", now()),
         )
 
     def active_review(self, specialist_id, command):
-        review = self.data["review"]
+        review = self.review
         require(
-            self.data["status"] == "UNDER_REVIEW"
+            self.status == "UNDER_REVIEW"
             and review
-            and review["specialistId"] == specialist_id,
+            and review.specialist_id == specialist_id,
             "Проверка недоступна этому специалисту.",
             409,
         )
         require(
-            command.get("sourceVersionId") == self.data["latest"]["id"]
-            and command.get("revision") == review["revision"],
+            command.get("sourceVersionId") == self.version_id
+            and command.get("revision") == review.revision,
             "Оценка изменилась. Обновите заявку перед продолжением.",
             409,
         )
-        return Review(review)
+        return review
 
     def save_assessment(self, specialist_id, command):
         review = self.active_review(specialist_id, command)
-        findings = review.assess(command.get("findings"))
         return ChangeSet(
-            self.data["id"],
+            self.id,
             specialist_id,
-            review=dict(review.data, findings=findings, state="ASSESSED"),
+            review=review.assess(command.get("findings")),
         )
 
     def request_supplement(self, specialist_id, command):
@@ -384,12 +534,11 @@ class Application:
         )
         instructions = text(command.get("text"), "Инструкции по дополнению")
         return ChangeSet(
-            self.data["id"],
+            self.id,
             specialist_id,
-            "NEEDS_SUPPLEMENT",
-            instructions,
-            review=dict(review.data, state="SUPPLEMENT_REQUESTED"),
-            decision=dict(kind="request", text=instructions),
+            self.next_event("NEEDS_SUPPLEMENT", instructions),
+            review=replace(review, state="SUPPLEMENT_REQUESTED"),
+            decision=SupplementRequest(instructions),
         )
 
     def complete(self, specialist_id, command):
@@ -399,10 +548,9 @@ class Application:
         )
         conclusion = text(command.get("text"), "Заключение")
         return ChangeSet(
-            self.data["id"],
+            self.id,
             specialist_id,
-            "COMPLETED",
-            "Выдано заключение о комплектности",
-            review=dict(review.data, state="COMPLETED"),
-            decision=dict(kind="conclusion", text=conclusion),
+            self.next_event("COMPLETED", "Выдано заключение о комплектности"),
+            review=replace(review, state="COMPLETED"),
+            decision=Conclusion(conclusion),
         )

@@ -4,7 +4,23 @@ import json
 import sqlite3
 from pathlib import Path
 
-from domain import Application, ChangeSet, now, processing_deadline, require, uid
+from domain import (
+    Application,
+    ApplicationVersion,
+    ChangeSet,
+    ChecklistItem,
+    Document,
+    Questionnaire,
+    Review,
+    Finding,
+    SupplementContext,
+    SupplementRequest,
+    User,
+    now,
+    processing_deadline,
+    require,
+    uid,
+)
 
 
 class ApplicationRepository:
@@ -59,14 +75,19 @@ class ApplicationRepository:
         )
         require(
             application
-            and (
-                user["role"] == "SPECIALIST" or application["applicantId"] == user["id"]
-            ),
+            and (user.role == "SPECIALIST" or application["applicantId"] == user.id),
             "Заявка не найдена.",
             404,
         )
-        application["dueAt"] = processing_deadline(application["submittedAt"])
+        self.add_deadline(application)
         return application
+
+    @staticmethod
+    def add_deadline(application):
+        application["dueAt"] = processing_deadline(application["submittedAt"])
+        application["overdue"] = (
+            application["status"] != "COMPLETED" and now() > application["dueAt"]
+        )
 
     def version(self, version_id, content=False):
         version = self.one("SELECT * FROM versions WHERE id=?", (version_id,))
@@ -133,180 +154,255 @@ class ApplicationRepository:
         return application
 
     def load_supplement_context(
-        self, application_id, applicant_id, source_version_id=None
-    ):
-        self.permitted(application_id, dict(id=applicant_id, role="APPLICANT"))
+        self, application_id, user: User, source_version_id
+    ) -> SupplementContext:
+        self.permitted(application_id, user)
         row = self.one(
             "SELECT id FROM versions WHERE applicationId=? AND id=?",
             (application_id, source_version_id),
         )
         require(row, "Исходная версия не найдена в этой заявке.", 409)
-        return self.version(row["id"], content=True)
+        data = self.version(row["id"], content=True)
+        q = data["questionnaire"]
+        version = ApplicationVersion(
+            data["number"],
+            Questionnaire(
+                q["citizenship"],
+                q["isHighlyQualified"],
+                q["isResettlementParticipant"],
+                q["hasLanguageDocument"],
+                q["hasInn"],
+                q["inn"],
+            ),
+            [
+                ChecklistItem(i["code"], i["requiredAction"], i["basis"], i["id"])
+                for i in data["checklist"]
+            ],
+            [
+                Document(
+                    d["code"],
+                    d["kind"],
+                    d["fileName"],
+                    d["mediaType"],
+                    d["content"],
+                    d["id"],
+                    d["attachedAt"],
+                )
+                for d in data["documents"]
+            ],
+            data["requestId"],
+            data["id"],
+            data["submittedAt"],
+        )
+        return SupplementContext(application_id, user.id, version)
 
-    def begin_and_lock(self, application_id, applicant_id):
+    def begin_and_lock(self, application_id, user: User):
         self.begin()
+        data = self.permitted(application_id, user)
+        version = self.one(
+            "SELECT id,number FROM versions WHERE applicationId=? ORDER BY number DESC LIMIT 1",
+            (application_id,),
+        )
+        event = self.one(
+            "SELECT max(number) AS number FROM status_events WHERE applicationId=?",
+            (application_id,),
+        )
+        row = self.one(
+            "SELECT * FROM reviews WHERE versionId=? ORDER BY startedAt DESC,id DESC LIMIT 1",
+            (version["id"],),
+        )
+        review = request = None
+        if row:
+            findings = self.many(
+                "SELECT f.*,i.code FROM findings f JOIN checklist_items i ON i.id=f.itemId WHERE reviewId=?",
+                (row["id"],),
+            )
+            review = Review(
+                row["id"],
+                version["id"],
+                row["specialistId"],
+                row["state"],
+                row["startedAt"],
+                row["assessedAt"],
+                row["revision"],
+                tuple(
+                    Finding(f["code"], f["assessment"], f["comment"], f["id"])
+                    for f in findings
+                ),
+            )
+            result = self.one(
+                "SELECT * FROM supplement_requests WHERE reviewId=?", (review.id,)
+            )
+            if result:
+                request = SupplementRequest(
+                    result["instructions"], result["id"], result["requestedAt"]
+                )
         return Application(
-            self.view(application_id, dict(id=applicant_id, role="APPLICANT"))
+            application_id,
+            data["applicantId"],
+            data["status"],
+            data["submittedAt"],
+            version["id"],
+            version["number"],
+            event["number"],
+            request,
+            review,
         )
 
-    def begin_and_lock_for_review(self, application_id, specialist_id):
-        self.begin()
-        return Application(
-            self.view(application_id, dict(id=specialist_id, role="SPECIALIST"))
-        )
+    def begin_and_lock_for_review(self, application_id, user: User):
+        return self.begin_and_lock(application_id, user)
 
     def save(self, change: ChangeSet) -> None:
         """Persist a change within the caller's transaction; do not commit here."""
         if not self.db.in_transaction:
             self.begin()
-        stamp = now()
         if change.applicant_id:
             self.db.execute(
                 "INSERT INTO applications VALUES (?,?,?,?)",
-                (change.application_id, change.applicant_id, change.status, stamp),
+                (
+                    change.application_id,
+                    change.applicant_id,
+                    change.event.new_status,
+                    change.version.submitted_at,
+                ),
             )
         if change.version:
-            self._save_version(change, stamp)
+            self._save_version(change)
         if change.review:
-            self._save_review(change, stamp)
+            self._save_review(change)
         if change.decision:
-            self._save_decision(change, stamp)
-        if change.status:
-            self._save_status(change, stamp)
+            self._save_decision(change)
+        if change.event:
+            self._save_status(change)
 
-    def _save_version(self, change: ChangeSet, stamp: str) -> None:
+    def _save_version(self, change: ChangeSet) -> None:
         version = change.version
-        version_id = uid()
+        version_id = version.id
         self.db.execute(
             "INSERT INTO versions VALUES (?,?,?,?,?,?)",
             (
                 version_id,
                 change.application_id,
-                version["requestId"],
-                version["number"],
-                json.dumps(version["questionnaire"].to_payload(), ensure_ascii=False),
-                stamp,
+                version.request_id,
+                version.number,
+                json.dumps(version.questionnaire.to_payload(), ensure_ascii=False),
+                version.submitted_at,
             ),
         )
         items = {}
-        for item in version["checklist"]:
-            item_id = uid()
-            items[item["code"]] = item_id
+        for item in version.checklist:
+            item_id = item.id
+            items[item.code] = item_id
             self.db.execute(
                 "INSERT INTO checklist_items VALUES (?,?,?,?,?)",
                 (
                     item_id,
                     version_id,
-                    item["code"],
-                    item["requiredAction"],
-                    item["basis"],
+                    item.code,
+                    item.required_action,
+                    item.basis,
                 ),
             )
-        for document in version["documents"]:
+        for document in version.documents:
             self.db.execute(
                 "INSERT INTO documents VALUES (?,?,?,?,?,?,?,?)",
                 (
-                    uid(),
+                    document.id,
                     version_id,
-                    items[document["code"]],
-                    document["kind"],
-                    document["fileName"],
-                    document["mediaType"],
-                    document["content"],
-                    stamp,
+                    items[document.checklist_code],
+                    document.document_kind,
+                    document.file_name,
+                    document.media_type,
+                    document.file_content,
+                    document.attached_at,
                 ),
             )
 
-    def _save_review(self, change: ChangeSet, stamp: str) -> None:
+    def _save_review(self, change: ChangeSet) -> None:
         review = change.review
-        existing = self.one("SELECT id FROM reviews WHERE id=?", (review["id"],))
-        if not existing:
+        if review.state == "OPEN":
             self.db.execute(
                 "INSERT INTO reviews VALUES (?,?,?,?,?,?,?)",
                 (
-                    review["id"],
-                    review["versionId"],
-                    review["specialistId"],
-                    review["state"],
-                    stamp,
+                    review.id,
+                    review.version_id,
+                    review.specialist_id,
+                    review.state,
+                    review.started_at,
                     None,
                     0,
                 ),
             )
+        elif change.decision:
+            self.db.execute(
+                "UPDATE reviews SET state=?,revision=revision+1 WHERE id=?",
+                (review.state, review.id),
+            )
         else:
             self.db.execute(
-                "UPDATE reviews SET state=?, assessedAt=?,revision=revision+1 WHERE id=?",
-                (review["state"], stamp, review["id"]),
+                "UPDATE reviews SET state=?,assessedAt=?,revision=revision+1 WHERE id=?",
+                (review.state, review.assessed_at, review.id),
             )
-            if not change.decision:
-                self.db.execute(
-                    "DELETE FROM findings WHERE reviewId=?", (review["id"],)
+            self.db.execute("DELETE FROM findings WHERE reviewId=?", (review.id,))
+            items = {
+                item["code"]: item["id"]
+                for item in self.many(
+                    "SELECT * FROM checklist_items WHERE versionId=?",
+                    (review.version_id,),
                 )
-                items = {
-                    item["code"]: item["id"]
-                    for item in self.many(
-                        "SELECT * FROM checklist_items WHERE versionId=?",
-                        (review["versionId"],),
-                    )
-                }
-                for finding in review["findings"]:
-                    self.db.execute(
-                        "INSERT INTO findings VALUES (?,?,?,?,?)",
-                        (
-                            uid(),
-                            review["id"],
-                            items[finding["code"]],
-                            finding["assessment"],
-                            finding["comment"],
-                        ),
-                    )
+            }
+            for finding in review.findings:
+                self.db.execute(
+                    "INSERT INTO findings VALUES (?,?,?,?,?)",
+                    (
+                        finding.id,
+                        review.id,
+                        items[finding.code],
+                        finding.assessment,
+                        finding.comment,
+                    ),
+                )
 
-    def _save_decision(self, change: ChangeSet, stamp: str) -> None:
+    def _save_decision(self, change: ChangeSet) -> None:
         decision = change.decision
-        if decision["kind"] == "request":
+        if isinstance(decision, SupplementRequest):
             self.db.execute(
                 "INSERT INTO supplement_requests VALUES (?,?,?,?)",
-                (uid(), change.review["id"], decision["text"], stamp),
+                (
+                    decision.id,
+                    change.review.id,
+                    decision.instructions,
+                    decision.requested_at,
+                ),
             )
         else:
             self.db.execute(
                 "INSERT INTO conclusions VALUES (?,?,?,?,?)",
                 (
-                    uid(),
-                    change.review["id"],
+                    decision.id,
+                    change.review.id,
                     change.application_id,
-                    decision["text"],
-                    stamp,
+                    decision.conclusion_text,
+                    decision.issued_at,
                 ),
             )
 
-    def _save_status(self, change: ChangeSet, stamp: str) -> None:
-        previous = self.one(
-            "SELECT newStatus FROM status_events WHERE applicationId=? "
-            "ORDER BY number DESC LIMIT 1",
-            (change.application_id,),
-        )
-        number = (
-            self.one(
-                "SELECT count(*) AS n FROM status_events WHERE applicationId=?",
-                (change.application_id,),
-            )["n"]
-            + 1
-        )
+    def _save_status(self, change: ChangeSet) -> None:
+        event = change.event
         self.db.execute(
             "INSERT INTO status_events VALUES (?,?,?,?,?,?,?,?)",
             (
-                uid(),
+                event.id,
                 change.application_id,
                 change.actor_id,
-                number,
-                previous["newStatus"] if previous else None,
-                change.status,
-                stamp,
-                change.comment,
+                event.number,
+                event.previous_status,
+                event.new_status,
+                event.occurred_at,
+                event.comment,
             ),
         )
         self.db.execute(
             "UPDATE applications SET status=? WHERE id=?",
-            (change.status, change.application_id),
+            (change.event.new_status, change.application_id),
         )
