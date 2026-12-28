@@ -10,6 +10,7 @@ import {
   notify,
   api,
   on,
+  assessmentLabel,
   checklistHtml,
 } from "./ui.js";
 import { showAuth } from "./auth.js";
@@ -93,10 +94,6 @@ function previousVersionsHtml(versions) {
     )
     .join("");
   return `<section class="panel"><h2>Предыдущие версии</h2>${items}</section>`;
-}
-
-function assessmentLabel(assessment) {
-  return assessment === "CONFORMS" ? "Соответствует" : "Требует исправления";
 }
 
 async function applicationDetail(id) {

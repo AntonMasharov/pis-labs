@@ -230,12 +230,29 @@ def run(record):
             open_first()
             page.get_by_role("link", name="Дополнить заявку").click()
             expect(page.get_by_role("heading", name="Дополнить заявку")).to_be_visible()
+            items = page.locator("#application-form .finding")
+            expect(items).to_have_count(3)
+            for index, (action, comment) in enumerate(
+                [
+                    ("получить сертификат", "Приложите сертификат о знаниях."),
+                    ("цветные фотографии", "Цветная фотография представлена."),
+                    ("Получить ИНН", "Получите ИНН и укажите номер в анкете."),
+                ]
+            ):
+                item = items.nth(index)
+                expect(item.locator(".rule")).to_contain_text(action)
+                expect(item.locator(".preserve")).to_contain_text(comment)
+                expect(item.locator(f"#file-5{index + 1}")).to_be_attached()
             page.get_by_label("У меня уже есть ИНН").check()
             page.locator("#inn").fill("123456789012")
             page.get_by_label(
                 "Есть документ, подтверждающий знание языка, истории и законодательства"
             ).check()
+            page.locator("#calculate").click()
+            expect(page.locator("#calculated .rule")).to_have_count(3)
+            expect(items.last).to_contain_text("Получить ИНН")
             page.locator("#file-51").set_input_files(certificate)
+            expect(items.first).to_contain_text("Приложите сертификат о знаниях.")
             expect(page.locator("[name=keep]")).to_be_checked()
             page.get_by_role(
                 "button", name="Отправить дополнение", exact=True

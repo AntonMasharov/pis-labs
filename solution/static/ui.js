@@ -95,6 +95,10 @@ function on(selector, event, handler) {
     });
 }
 
+function assessmentLabel(assessment) {
+  return assessment === "CONFORMS" ? "Соответствует" : "Требует исправления";
+}
+
 function checklistHtml(items) {
   return items
     .map(
@@ -117,5 +121,6 @@ export {
   notify,
   api,
   on,
+  assessmentLabel,
   checklistHtml,
 };
