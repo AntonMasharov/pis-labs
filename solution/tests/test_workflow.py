@@ -45,6 +45,7 @@ class Client:
             response = self.opener.open(request)
         except urllib.error.HTTPError as error:
             response = error
+        self.response_headers = response.headers
         data = response.read()
         if response.headers.get_content_type() == "application/json":
             data = json.loads(data)
@@ -312,6 +313,48 @@ class WorkflowTest(unittest.TestCase):
             selectedDocumentIds=[d["id"] for d in a["latest"]["documents"]],
             newDocuments=[],
         )
+
+    def test_stale_supplement_precedes_invalid_fields(self):
+        app_id = self.submit()
+        path = f"/applications/{app_id}/versions"
+        command = self.supplement_command(self.request_supplement(app_id))
+        for invalid in (dict(questionnaire={}), dict(newDocuments=[{}])):
+            bad = command | invalid
+            self.assertEqual(self.applicant.call(path, bad)[0], 400)
+            for key in ("sourceVersionId", "requestId"):
+                with self.subTest(key=key, invalid=invalid):
+                    status, result = self.applicant.call(path, bad | {key: "stale"})
+                    self.assertEqual(status, 409)
+                    self.assertIn("Откройте", result["error"])
+        self.assertEqual(self.applicant.call(path, command)[0], 201)
+        stale = command | {"questionnaire": {}}
+        self.assertEqual(self.applicant.call(path, stale)[0], 409)
+        self.assertEqual(self.view(app_id)["latest"]["number"], 2)
+
+    def test_method_not_allowed_and_unknown_routes(self):
+        for path, method, allowed in [
+            ("/applications", "DELETE", "GET, POST"),
+            ("/applications/completed", "POST", "GET"),
+            ("/me", "PATCH", "GET"),
+            ("/sms-challenges", "GET", "POST"),
+            ("/sessions", "DELETE", "POST"),
+            ("/sessions/current", "GET", "DELETE"),
+            ("/checklist", "GET", "POST"),
+            ("/applications/abc", "PUT", "GET"),
+            ("/applications/abc/supplement-form", "POST", "GET"),
+            ("/applications/abc/versions", "GET", "POST"),
+            ("/applications/abc/reviews", "DELETE", "POST"),
+            ("/applications/abc/reviews/current", "POST", "PATCH"),
+            ("/applications/abc/supplement-requests", "GET", "POST"),
+            ("/applications/abc/conclusions", "DELETE", "POST"),
+            ("/documents/abc", "OPTIONS", "GET"),
+        ]:
+            with self.subTest(path=path, method=method):
+                status, _ = self.applicant.call(path, method=method)
+                self.assertEqual(status, 405)
+                self.assertEqual(self.applicant.response_headers["Allow"], allowed)
+        for path in ("/unknown", "/applications/abc/unknown"):
+            self.assertEqual(self.applicant.call(path, method="POST")[0], 404)
 
     def test_open_supplement_requires_owner_and_current_request(self):
         app_id = self.submit()

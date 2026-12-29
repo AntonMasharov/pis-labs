@@ -194,8 +194,7 @@ class ApplicationVersion:
 
 @dataclass(frozen=True)
 class SupplementContext:
-    application_id: str
-    applicant_id: str
+    application: "Application"
     source_version: ApplicationVersion
 
 
@@ -342,7 +341,7 @@ class SupplementValidator:
         previous = {}
         if context:
             require(
-                command.application_id == context.application_id
+                command.application_id == context.application.id
                 and command.source_version_id == context.source_version.id,
                 "Исходная версия не найдена в этой заявке.",
                 409,
@@ -556,17 +555,22 @@ class Application:
         )
         return ChangeSet(updated, actor_id, event, version, review, decision)
 
-    def accept_supplement(
-        self, applicant_id, command: SupplementCommand, checklist, documents
-    ):
+    def require_current_supplement(self, applicant_id, source_version_id, request_id):
         require(self.applicant_id == applicant_id, "Заявка не найдена.", 404)
         require(
             self.status == ApplicationStatus.NEEDS_SUPPLEMENT
-            and command.source_version_id == self.version_id
+            and source_version_id == self.version_id
             and self.request
-            and command.request_id == self.request.id,
+            and request_id == self.request.id,
             "Заявка изменилась. Откройте её заново и проверьте принятую версию.",
             409,
+        )
+
+    def accept_supplement(
+        self, applicant_id, command: SupplementCommand, checklist, documents
+    ):
+        self.require_current_supplement(
+            applicant_id, command.source_version_id, command.request_id
         )
         return self._change(
             applicant_id,

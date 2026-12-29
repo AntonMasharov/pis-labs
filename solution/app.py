@@ -35,6 +35,26 @@ ROOT = Path(__file__).resolve().parent
 LOG = logging.getLogger("patent")
 
 
+API_METHODS = {
+    "/api/sms-challenges": ("POST",),
+    "/api/sessions": ("POST",),
+    "/api/sessions/current": ("DELETE",),
+    "/api/me": ("GET",),
+    "/api/checklist": ("POST",),
+    "/api/applications": ("GET", "POST"),
+    "/api/applications/completed": ("GET",),
+}
+APPLICATION_METHODS = {
+    None: ("GET",),
+    "supplement-form": ("GET",),
+    "versions": ("POST",),
+    "reviews": ("POST",),
+    "reviews/current": ("PATCH",),
+    "supplement-requests": ("POST",),
+    "conclusions": ("POST",),
+}
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         # Do not log phone numbers, tokens, document contents or query strings.
@@ -61,7 +81,8 @@ class Handler(BaseHTTPRequestHandler):
         for k, v in (headers or {}).items():
             self.send_header(k, v)
         self.end_headers()
-        self.wfile.write(content)
+        if self.command != "HEAD":
+            self.wfile.write(content)
 
     def token(self):
         cookies = SimpleCookie()
@@ -117,12 +138,30 @@ class Handler(BaseHTTPRequestHandler):
                     403,
                 )
             path = urlsplit(self.path).path
-            if get and (
-                path in ("/", "/style.css") or re.fullmatch(r"/[a-z-]+\.js", path)
-            ):
+            static = path in ("/", "/style.css") or (
+                re.fullmatch(r"/[a-z-]+\.js", path)
+                and (ROOT / "static" / path[1:]).is_file()
+            )
+            application_match = re.fullmatch(
+                r"/api/applications/([a-f0-9-]+)(?:/(.+))?", path
+            )
+            document_match = re.fullmatch(r"/api/documents/([a-f0-9-]+)", path)
+            if static or document_match:
+                allowed = ("GET",)
+            elif application_match:
+                allowed = APPLICATION_METHODS.get(application_match[2])
+            else:
+                allowed = API_METHODS.get(path)
+            require(allowed, "Страница не найдена.", 404)
+            if self.command not in allowed:
+                return self.send(
+                    405,
+                    dict(error="Метод не поддерживается."),
+                    headers={"Allow": ", ".join(allowed)},
+                )
+            if static:
                 if path.endswith(".js"):
                     script = ROOT / "static" / path[1:]
-                    require(script.is_file(), "Модуль не найден.", 404)
                     return self.send(
                         200, script.read_bytes(), "text/javascript; charset=utf-8"
                     )
@@ -132,13 +171,12 @@ class Handler(BaseHTTPRequestHandler):
                     "style.css": "text/css; charset=utf-8",
                 }[name]
                 return self.send(200, (ROOT / "static" / name).read_bytes(), media)
-            require(path.startswith("/api/"), "Страница не найдена.", 404)
             command = self.read_command() if post or self.command == "PATCH" else {}
             with ApplicationRepository(self.server.db_path) as store:
                 auth = SessionService(store)
-                if post and path == "/api/sms-challenges":
+                if path == "/api/sms-challenges":
                     return self.send(201, auth.send_code(command))
-                if post and path == "/api/sessions":
+                if path == "/api/sessions":
                     token, result = auth.authenticate(command)
                     return self.send(
                         201,
@@ -157,7 +195,7 @@ class Handler(BaseHTTPRequestHandler):
                         "Обновите страницу и повторите действие.",
                         403,
                     )
-                if get and path == "/api/me":
+                if path == "/api/me":
                     return self.send(
                         200,
                         dict(
@@ -169,7 +207,7 @@ class Handler(BaseHTTPRequestHandler):
                             statuses=STATUSES,
                         ),
                     )
-                if self.command == "DELETE" and path == "/api/sessions/current":
+                if path == "/api/sessions/current":
                     store.db.execute(
                         "DELETE FROM sessions WHERE tokenHash=?", (session.token_hash,)
                     )
@@ -180,19 +218,19 @@ class Handler(BaseHTTPRequestHandler):
                             "Set-Cookie": "session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"
                         },
                     )
-                if post and path == "/api/checklist":
+                if path == "/api/checklist":
                     SessionService.require_role(user, "APPLICANT")
                     questionnaire = SupplementValidator().parse_questionnaire(command)
                     checklist = ChecklistPolicy().calculate(questionnaire)
                     return self.send(
                         200, dict(checklist=[item.to_payload() for item in checklist])
                     )
-                if path == "/api/applications/completed" and get:
+                if path == "/api/applications/completed":
                     return self.send(
                         200,
                         ApplicationQueryService(store).dashboard(user, completed=True),
                     )
-                if path == "/api/applications" and (get or post):
+                if path == "/api/applications":
                     if post:
                         app_id = SubmissionService(store).submit(user, command)
                         return self.send(201, dict(id=app_id))
@@ -200,27 +238,23 @@ class Handler(BaseHTTPRequestHandler):
                         200,
                         ApplicationQueryService(store).dashboard(user, completed=False),
                     )
-                match = re.fullmatch(
-                    r"/api/applications/([a-f0-9-]+)(?:/(supplement-form|versions|reviews|reviews/current|supplement-requests|conclusions))?",
-                    path,
-                )
-                if match:
-                    app_id, resource = match.groups()
-                    if get and not resource:
+                if application_match:
+                    app_id, resource = application_match.groups()
+                    if not resource:
                         return self.send(
                             200,
                             ApplicationQueryService(store).get_own_application(
                                 user, app_id
                             ),
                         )
-                    if get and resource == "supplement-form":
+                    if resource == "supplement-form":
                         return self.send(
                             200,
                             ApplicationQueryService(store).open_supplement(
                                 user, app_id
                             ),
                         )
-                    if post and resource == "versions":
+                    if resource == "versions":
                         command["applicationId"] = app_id
                         result = SupplementController(store).submit(
                             self.token(), command
@@ -228,22 +262,20 @@ class Handler(BaseHTTPRequestHandler):
                         return self.send(201, result)
                     service = ReviewService(store)
                     operations = {
-                        ("POST", "reviews"): service.start,
-                        ("PATCH", "reviews/current"): service.save_assessment,
-                        ("POST", "supplement-requests"): service.request_supplement,
-                        ("POST", "conclusions"): service.complete,
+                        "reviews": service.start,
+                        "reviews/current": service.save_assessment,
+                        "supplement-requests": service.request_supplement,
+                        "conclusions": service.complete,
                     }
-                    operation = operations.get((self.command, resource))
-                    require(operation, "Метод не поддерживается.", 405)
+                    operation = operations[resource]
                     user = auth.require_specialist(self.token())
                     result = operation(user, app_id, command)
                     return self.send(201 if post else 200, dict(id=result))
-                match = re.fullmatch(r"/api/documents/([a-f0-9-]+)", path)
-                if match and get:
+                if document_match:
                     doc = store.one(
                         "SELECT d.*,v.applicationId FROM documents d JOIN versions v "
                         "ON v.id=d.versionId WHERE d.id=?",
-                        (match[1],),
+                        (document_match[1],),
                     )
                     require(doc, "Файл не найден.", 404)
                     store.permitted(doc["applicationId"], user)
@@ -277,6 +309,7 @@ class Handler(BaseHTTPRequestHandler):
             )
 
     do_GET = do_POST = do_PATCH = do_DELETE = handle_request
+    do_PUT = do_OPTIONS = do_HEAD = do_TRACE = do_CONNECT = handle_request
 
 
 def create_server(db_path, port=8000, specialist_phone="+79990000001"):

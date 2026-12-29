@@ -142,17 +142,13 @@ class ApplicationRepository:
         )
         return application
 
-    def load_supplement_context(
-        self, application_id, user: User, source_version_id
-    ) -> SupplementContext:
-        self.permitted(application_id, user)
-        row = self.one(
-            "SELECT id FROM versions WHERE applicationId=? AND id=?",
-            (application_id, source_version_id),
-        )
-        require(row, "Исходная версия не найдена в этой заявке.", 409)
-        version = self.load_version(row["id"])
-        return SupplementContext(application_id, user.id, version)
+    def load_supplement_context(self, application_id, user: User) -> SupplementContext:
+        # Keep the initial read consistent without holding a write lock during validation.
+        with self.db:
+            self.db.execute("BEGIN")
+            application = self.load_application(application_id, user)
+            version = self.load_version(application.version_id)
+        return SupplementContext(application, version)
 
     def load_version(self, version_id) -> ApplicationVersion:
         data = self.version(version_id, content=True)
@@ -190,6 +186,9 @@ class ApplicationRepository:
 
     def begin_and_lock(self, application_id, user: User):
         self.begin()
+        return self.load_application(application_id, user)
+
+    def load_application(self, application_id, user: User):
         data = self.permitted(application_id, user)
         version = self.one(
             "SELECT id,number FROM versions WHERE applicationId=? ORDER BY number DESC LIMIT 1",

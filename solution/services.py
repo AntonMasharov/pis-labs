@@ -184,12 +184,12 @@ class SupplementService:
     def submit(self, user: User, payload: dict):
         SessionService.require_role(user, Role.APPLICANT)
         source_id = text(payload.get("sourceVersionId"), "Исходная версия", 80)
-        context = self.store.load_supplement_context(
-            payload["applicationId"], user, source_id
-        )
+        request_id = text(payload.get("requestId"), "Запрос дополнения", 80)
+        context = self.store.load_supplement_context(payload["applicationId"], user)
+        context.application.require_current_supplement(user.id, source_id, request_id)
+        payload = dict(payload, sourceVersionId=source_id, requestId=request_id)
         validator = SupplementValidator()
         command: SupplementCommand = validator.parse(payload)
-        text(command.request_id, "Запрос дополнения", 80)
         documents = validator.validate(command, context)
         checklist = ChecklistPolicy().calculate(command.questionnaire)
         try:
